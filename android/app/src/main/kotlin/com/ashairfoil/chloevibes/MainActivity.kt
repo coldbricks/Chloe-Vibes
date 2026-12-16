@@ -28,6 +28,9 @@ import com.ashairfoil.chloevibes.audio.NUM_BANDS
 import com.ashairfoil.chloevibes.audio.findPreset
 import com.ashairfoil.chloevibes.device.BleDeviceInfo
 import com.ashairfoil.chloevibes.device.BleDeviceManager
+import com.ashairfoil.chloevibes.device.ConnectionState
+import com.ashairfoil.chloevibes.device.HapticDevice
+import com.ashairfoil.chloevibes.device.IntifaceDeviceManager
 import com.ashairfoil.chloevibes.ui.ChloeVibesTheme
 import com.ashairfoil.chloevibes.ui.MainScreen
 import com.ashairfoil.chloevibes.ui.MainScreenState
@@ -37,6 +40,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var chloeVibesApplication: ChloeVibesApplication
     private lateinit var audioCaptureManager: AudioCaptureManager
     private lateinit var bleDeviceManager: BleDeviceManager
+    private lateinit var intifaceManager: IntifaceDeviceManager
+    private val activeDevice: HapticDevice get() = chloeVibesApplication.activeDevice
     private val uiState = MainScreenState()
     private val handler = Handler(Looper.getMainLooper())
     private val discoveredDevices = mutableStateListOf<BleDeviceInfo>()
@@ -100,13 +105,16 @@ class MainActivity : ComponentActivity() {
         audioCaptureManager = chloeVibesApplication.audioCaptureManager
         uiState.audioSource = audioCaptureManager.sourceMode
         bleDeviceManager = chloeVibesApplication.bleDeviceManager
-        uiState.connectionState = bleDeviceManager.connectionState
-        uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
+        intifaceManager = chloeVibesApplication.intifaceManager
+        uiState.useIntiface = chloeVibesApplication.useIntiface
+        uiState.intifaceUrl = intifaceManager.serverUrl
+        uiState.connectionState = activeDevice.connectionState
+        uiState.connectedDeviceName = activeDevice.connectedDeviceName
         uiState.batteryLevel = bleDeviceManager.batteryLevel
-        discoveredDevices.addAll(bleDeviceManager.getDiscoveredDevices())
+        discoveredDevices.addAll(activeDevice.getDiscoveredDevices())
 
-        // Wire BLE callbacks
-        bleDeviceManager.onDeviceDiscovered = { device ->
+        // Wire device callbacks (same UI handlers for BLE and Intiface)
+        val onDiscovered: (BleDeviceInfo) -> Unit = { device ->
             handler.post {
                 // Replace-or-add so late-arriving names and fresher RSSI
                 // readings update the entry instead of being dropped.
@@ -118,12 +126,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        bleDeviceManager.onConnectionStateChanged = { state ->
+        val onStateChanged: (ConnectionState) -> Unit = { state ->
             handler.post {
                 uiState.connectionState = state
-                uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
+                uiState.connectedDeviceName = activeDevice.connectedDeviceName
             }
         }
+        bleDeviceManager.onDeviceDiscovered = onDiscovered
+        bleDeviceManager.onConnectionStateChanged = onStateChanged
+        intifaceManager.onDeviceDiscovered = onDiscovered
+        intifaceManager.onConnectionStateChanged = onStateChanged
+        intifaceManager.onStatusMessage = { message -> handler.post { uiState.intifaceStatus = message } }
         bleDeviceManager.onBatteryUpdate = { level ->
             handler.post { uiState.batteryLevel = level }
         }
@@ -170,11 +183,23 @@ class MainActivity : ComponentActivity() {
                     onScanDevices = { scanForDevices() },
                     onConnectDevice = { address ->
                         chloeVibesApplication.armConnectedDeviceForCompanion()
-                        bleDeviceManager.connect(address)
+                        activeDevice.connect(address)
                     },
                     onDisconnectDevice = {
                         chloeVibesApplication.disarmCompanion()
-                        bleDeviceManager.disconnect()
+                        activeDevice.disconnect()
+                    },
+                    onDeviceModeChanged = { intiface ->
+                        chloeVibesApplication.setUseIntiface(intiface)
+                        uiState.useIntiface = intiface
+                        uiState.connectionState = activeDevice.connectionState
+                        uiState.connectedDeviceName = activeDevice.connectedDeviceName
+                        uiState.intifaceStatus = null
+                        discoveredDevices.clear()
+                    },
+                    onIntifaceUrlChanged = { url ->
+                        uiState.intifaceUrl = url
+                        intifaceManager.serverUrl = url
                     },
                     onClimaxReset = {
                         audioCaptureManager.requestClimaxReset()
@@ -218,6 +243,9 @@ class MainActivity : ComponentActivity() {
         bleDeviceManager.onDeviceDiscovered = null
         bleDeviceManager.onConnectionStateChanged = null
         bleDeviceManager.onBatteryUpdate = null
+        intifaceManager.onDeviceDiscovered = null
+        intifaceManager.onConnectionStateChanged = null
+        intifaceManager.onStatusMessage = null
         chloeVibesApplication.onSafetyStateChanged = null
         if (isFinishing) chloeVibesApplication.disconnectIfNoCompanionSession()
         super.onDestroy()
@@ -334,6 +362,12 @@ class MainActivity : ComponentActivity() {
     // -----------------------------------------------------------------------
 
     private fun scanForDevices() {
+        if (chloeVibesApplication.useIntiface) {
+            // Intiface mode talks to a websocket, not Bluetooth: no BLE permissions needed.
+            discoveredDevices.clear()
+            intifaceManager.startScan()
+            return
+        }
         val needed = mutableListOf<String>()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
