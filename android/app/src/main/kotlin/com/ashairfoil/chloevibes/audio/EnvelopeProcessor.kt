@@ -94,6 +94,14 @@ class EnvelopeProcessor {
     private var lastMagUpdateMs: Float = 0f
 
     /**
+     * Soft-follow mode (EroAud voice preset). Off = legacy behavior, unchanged.
+     * On: attacks start from the current value (no 0.4 jump), the level is
+     * tracked through Attack/Decay/Sustain with slower time constants, and
+     * Sustain is held steady with no stochastic micro-pauses or modulation.
+     */
+    var flowMode: Boolean = false
+
+    /**
      * After Decay completes: hold Sustain (organ/pad) or fall through Release
      * to true rest (pluck/boom). Mirrors Rust EnvelopeProcessor::enter_post_decay.
      */
@@ -152,7 +160,7 @@ class EnvelopeProcessor {
         // For short attacks (< 50ms), skip directly to peak.
         // Motor spin-up (~20ms) provides the physical ramp — sending peak
         // immediately ensures the BLE command carries the full transient.
-        if (attackMs < 50f) {
+        if (attackMs < 50f && !flowMode) {
             state = EnvelopeState.Decay
             value = attackTarget
             phaseStartValue = attackTarget
@@ -160,7 +168,7 @@ class EnvelopeProcessor {
         } else {
             state = EnvelopeState.Attack
             startTimeMs = currentTimeMs
-            phaseStartValue = value.coerceAtLeast(0.4f)
+            phaseStartValue = if (flowMode) value else value.coerceAtLeast(0.4f)
         }
 
         // Abort an active micro-pause on retrigger, but keep the scheduled
@@ -189,14 +197,20 @@ class EnvelopeProcessor {
      * make the hold smoother/faster than designed.
      */
     fun updateMagnitude(newMagnitude: Float, currentTimeMs: Float) {
-        if (state == EnvelopeState.Sustain) {
+        if (state == EnvelopeState.Sustain ||
+            (flowMode && (state == EnvelopeState.Attack || state == EnvelopeState.Decay))
+        ) {
             val dtS = if (lastMagUpdateMs > 0f) {
                 ((currentTimeMs - lastMagUpdateMs) / 1000f).coerceIn(0f, 0.05f)
             } else {
                 1f / 60f
             }
             lastMagUpdateMs = currentTimeMs
-            val tau = if (newMagnitude > magnitude) 0.050f else 0.110f
+            val tau = if (flowMode) {
+                if (newMagnitude > magnitude) 0.070f else 0.300f
+            } else {
+                if (newMagnitude > magnitude) 0.050f else 0.110f
+            }
             val alpha = (1f - kotlin.math.exp(-dtS / tau))
             magnitude = magnitude * (1f - alpha) + newMagnitude * alpha
         }
@@ -256,7 +270,11 @@ class EnvelopeProcessor {
             EnvelopeState.Sustain -> {
                 // Stochastic micro-pauses: true zero for 90–120 ms (time-based).
                 // silenceEvent flags the output stage to bypass slew/peak-hold.
-                if (microPauseUntilMs > 0f && currentTimeMs < microPauseUntilMs) {
+                if (flowMode) {
+                    // Voice follow: steady hold; the level comes from magnitude.
+                    microPauseUntilMs = 0f
+                    value = sustainLevel.coerceIn(0f, 1f)
+                } else if (microPauseUntilMs > 0f && currentTimeMs < microPauseUntilMs) {
                     value = 0f
                     silenceEvent = true
                 } else if (nextMicroPauseMs > 0f && currentTimeMs >= nextMicroPauseMs) {
@@ -425,8 +443,12 @@ class EnvelopeProcessor {
             release(currentTimeMs)
         }
 
-        // Update magnitude during sustain for dynamic/hybrid modes
-        if (gateOpen && state == EnvelopeState.Sustain &&
+        // Update magnitude during sustain for dynamic/hybrid modes (flow mode
+        // also tracks through Attack/Decay so a swelling voice is not frozen
+        // at the level it had when the gate opened).
+        if (gateOpen &&
+            (state == EnvelopeState.Sustain ||
+                (flowMode && (state == EnvelopeState.Attack || state == EnvelopeState.Decay))) &&
             (triggerMode == TriggerMode.Dynamic || triggerMode == TriggerMode.Hybrid)
         ) {
             updateMagnitude(mag, currentTimeMs)

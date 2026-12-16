@@ -9,6 +9,8 @@ import com.ashairfoil.chloevibes.audio.AudioCaptureManager
 import com.ashairfoil.chloevibes.audio.AudioSourceMode
 import com.ashairfoil.chloevibes.device.BleDeviceManager
 import com.ashairfoil.chloevibes.device.ConnectionState
+import com.ashairfoil.chloevibes.device.HapticDevice
+import com.ashairfoil.chloevibes.device.IntifaceDeviceManager
 import kotlin.math.roundToInt
 
 /** UI-facing safety snapshot for the primary audio path and emergency stop. */
@@ -23,6 +25,17 @@ class ChloeVibesApplication : Application() {
         private set
     lateinit var bleDeviceManager: BleDeviceManager
         private set
+    lateinit var intifaceManager: IntifaceDeviceManager
+        private set
+
+    /** True = route output through Intiface (any toy); false = direct Lovense BLE. */
+    @Volatile
+    var useIntiface = false
+        private set
+
+    /** The backend that currently receives audio-driven output. */
+    val activeDevice: HapticDevice
+        get() = if (useIntiface) intifaceManager else bleDeviceManager
 
     private val outputLock = Any()
     private var diagnosticsEnabled = false
@@ -72,6 +85,8 @@ class ChloeVibesApplication : Application() {
             android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         audioCaptureManager = AudioCaptureManager(applicationContext)
         bleDeviceManager = BleDeviceManager(applicationContext)
+        intifaceManager = IntifaceDeviceManager(applicationContext)
+        useIntiface = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_USE_INTIFACE, false)
 
         // The Application owns the only audio-to-device route. This prevents
         // an Activity callback from racing a bound companion session.
@@ -81,17 +96,17 @@ class ChloeVibesApplication : Application() {
             synchronized(outputLock) {
                 logOutputRouteLocked(output, output)
                 if (outputOwner != OutputOwner.Audio) return@synchronized
-                bleDeviceManager.setIntensity(output)
+                activeDevice.setIntensity(output)
             }
         }
         audioCaptureManager.onDualOutputUpdate = { motor1, motor2 ->
             synchronized(outputLock) {
                 logOutputRouteLocked(motor1, motor2)
                 if (outputOwner != OutputOwner.Audio) return@synchronized
-                if (bleDeviceManager.isDualMotor) {
-                    bleDeviceManager.setDualIntensity(motor1, motor2)
+                if (activeDevice.isDualMotor) {
+                    activeDevice.setDualIntensity(motor1, motor2)
                 } else {
-                    bleDeviceManager.setIntensity(motor1)
+                    activeDevice.setIntensity(motor1)
                 }
             }
         }
@@ -107,13 +122,29 @@ class ChloeVibesApplication : Application() {
 
     fun currentSafetyUiState(): SafetyUiState = safetyUiState
 
+    /**
+     * Switch between direct Lovense BLE and Intiface. The outgoing backend is
+     * zeroed and disconnected first so a toy is never left running.
+     */
+    fun setUseIntiface(enabled: Boolean) {
+        synchronized(outputLock) {
+            if (useIntiface == enabled) return
+            stopMotorsSafely()
+            runCatching { activeDevice.disconnect() }
+            isCompanionArmed = false
+            useIntiface = enabled
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(PREF_USE_INTIFACE, enabled).apply()
+        }
+    }
+
     private fun logOutputRouteLocked(motor1: Float, motor2: Float) {
         if (!diagnosticsEnabled) return
         val now = SystemClock.elapsedRealtime()
         if (now - diagnosticLastRouteMs < 2_000L) return
         diagnosticLastRouteMs = now
         Log.d("ChloeVibes-Output", "Output route: owner=$outputOwner " +
-            "connection=${bleDeviceManager.connectionState} dual=${bleDeviceManager.isDualMotor} " +
+            "connection=${activeDevice.connectionState} dual=${activeDevice.isDualMotor} " +
             "generated=$motor1,$motor2 allowed=${outputOwner == OutputOwner.Audio}")
     }
 
@@ -223,7 +254,7 @@ class ChloeVibesApplication : Application() {
         val stopProducer: Boolean
         val acquired: Boolean
         synchronized(outputLock) {
-            if (!isCompanionArmed || bleDeviceManager.connectionState != ConnectionState.Ready) {
+            if (!isCompanionArmed || activeDevice.connectionState != ConnectionState.Ready) {
                 return false
             }
             // Companion owns the device: disarm audio dead-man so it cannot
@@ -251,12 +282,12 @@ class ChloeVibesApplication : Application() {
             if (outputOwner != OutputOwner.Companion || companionSessionId != sessionId) {
                 return@synchronized false
             }
-            if (bleDeviceManager.connectionState != ConnectionState.Ready) {
+            if (activeDevice.connectionState != ConnectionState.Ready) {
                 stopMotorsSafely()
                 return@synchronized false
             }
             runCatching {
-                bleDeviceManager.setIntensity(
+                activeDevice.setIntensity(
                     HereSphereInversePositionScalarFallback.intensity(positionMilli)
                 )
             }.isSuccess
@@ -289,7 +320,7 @@ class ChloeVibesApplication : Application() {
             stopProducer = outputOwner == OutputOwner.Audio || audioCaptureManager.isRunning
             outputOwner = OutputOwner.Idle
             stopMotorsSafely()
-            runCatching { bleDeviceManager.disconnect() }
+            runCatching { activeDevice.disconnect() }
             isCompanionArmed = false
         }
         if (stopProducer) stopAudioProducerSafely()
@@ -346,7 +377,7 @@ class ChloeVibesApplication : Application() {
     }
 
     private fun stopMotorsSafely(): Boolean =
-        runCatching { bleDeviceManager.stopMotors() }.isSuccess
+        runCatching { activeDevice.stopMotors() }.isSuccess
 
     private enum class OutputOwner {
         Idle,
@@ -356,6 +387,8 @@ class ChloeVibesApplication : Application() {
 
     private companion object {
         const val NO_SESSION = Long.MIN_VALUE
+        const val PREFS_NAME = "chloevibes_prefs"
+        const val PREF_USE_INTIFACE = "use_intiface"
     }
 }
 

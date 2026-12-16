@@ -67,6 +67,9 @@ dependencies {
     // Core
     implementation("androidx.core:core-ktx:1.15.0")
 
+    // Websocket client for the Intiface (Buttplug) backend
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // Unit tests
     testImplementation("org.junit.jupiter:junit-jupiter-api:5.11.4")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.11.4")

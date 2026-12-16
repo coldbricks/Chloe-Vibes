@@ -167,6 +167,12 @@ class MainScreenState {
     var connectionState by mutableStateOf(ConnectionState.Disconnected)
     var connectedDeviceName by mutableStateOf<String?>(null)
     var batteryLevel by mutableIntStateOf(-1)
+    var useIntiface by mutableStateOf(false)
+    var intifaceUrl by mutableStateOf("ws://127.0.0.1:12345")
+    var intifaceStatus by mutableStateOf<String?>(null)
+    var deviceIsDual by mutableStateOf(false)
+    var motor1Enabled by mutableStateOf(true)
+    var motor2Enabled by mutableStateOf(true)
     var isCapturing by mutableStateOf(false)
     var audioSource by mutableStateOf(AudioSourceMode.SystemAudio)
     var hasRecentAudio by mutableStateOf(false)
@@ -258,6 +264,9 @@ fun MainScreen(
     onAutoLockClick: () -> Unit = {},
     onAutoLockRevert: () -> Unit = {},
     onAutoLockKeep: () -> Unit = {},
+    onDeviceModeChanged: (Boolean) -> Unit = {},
+    onIntifaceUrlChanged: (String) -> Unit = {},
+    onMotorEnabledChanged: (Int, Boolean) -> Unit = { _, _ -> },
     onParameterChanged: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -388,7 +397,16 @@ fun MainScreen(
                 onScanDevices = onScanDevices,
                 onDisconnectDevice = onDisconnectDevice,
                 discoveredDevices = discoveredDevices,
-                onConnectDevice = onConnectDevice
+                onConnectDevice = onConnectDevice,
+                useIntiface = state.useIntiface,
+                intifaceUrl = state.intifaceUrl,
+                intifaceStatus = state.intifaceStatus,
+                onDeviceModeChanged = onDeviceModeChanged,
+                onIntifaceUrlChanged = onIntifaceUrlChanged,
+                deviceIsDual = state.deviceIsDual,
+                motor1Enabled = state.motor1Enabled,
+                motor2Enabled = state.motor2Enabled,
+                onMotorEnabledChanged = onMotorEnabledChanged
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -1154,9 +1172,75 @@ private fun ControlsRow(
     onScanDevices: () -> Unit,
     onDisconnectDevice: () -> Unit,
     discoveredDevices: List<BleDeviceInfo>,
-    onConnectDevice: (String) -> Unit
+    onConnectDevice: (String) -> Unit,
+    useIntiface: Boolean = false,
+    intifaceUrl: String = "",
+    intifaceStatus: String? = null,
+    onDeviceModeChanged: (Boolean) -> Unit = {},
+    onIntifaceUrlChanged: (String) -> Unit = {},
+    deviceIsDual: Boolean = false,
+    motor1Enabled: Boolean = true,
+    motor2Enabled: Boolean = true,
+    onMotorEnabledChanged: (Int, Boolean) -> Unit = { _, _ -> }
 ) {
     var showDeviceDialog by remember { mutableStateOf(false) }
+
+    // Output route: direct Lovense Bluetooth, or Intiface (any toy Intiface supports)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+            selected = !useIntiface,
+            onClick = { onDeviceModeChanged(false) },
+            label = { Text("Direct Lovense") }
+        )
+        FilterChip(
+            selected = useIntiface,
+            onClick = { onDeviceModeChanged(true) },
+            label = { Text("Intiface (any toy)") }
+        )
+    }
+    if (useIntiface) {
+        Spacer(modifier = Modifier.height(6.dp))
+        OutlinedTextField(
+            value = intifaceUrl,
+            onValueChange = onIntifaceUrlChanged,
+            label = { Text("Intiface server address") },
+            singleLine = true,
+            enabled = connectionState == ConnectionState.Disconnected,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ChloeColors.Teal,
+                unfocusedBorderColor = ChloeColors.SurfaceVariant,
+                focusedTextColor = ChloeColors.OnSurface,
+                unfocusedTextColor = ChloeColors.OnSurface,
+                cursorColor = ChloeColors.Teal
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (intifaceStatus != null) {
+            Text(intifaceStatus, fontSize = 12.sp, color = ChloeColors.OnSurfaceDim)
+        }
+        if (deviceIsDual && connectionState == ConnectionState.Ready) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "Motors (tap to switch one off)",
+                fontSize = 12.sp,
+                color = ChloeColors.OnSurfaceDim
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = motor1Enabled,
+                    onClick = { onMotorEnabledChanged(1, !motor1Enabled) },
+                    label = { Text(if (motor1Enabled) "Motor 1: ON" else "Motor 1: OFF") }
+                )
+                FilterChip(
+                    selected = motor2Enabled,
+                    onClick = { onMotorEnabledChanged(2, !motor2Enabled) },
+                    label = { Text(if (motor2Enabled) "Motor 2: ON" else "Motor 2: OFF") }
+                )
+            }
+        }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1228,7 +1312,11 @@ private fun ControlsRow(
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (discoveredDevices.isEmpty()) {
-                        Text("Scanning for devices...", color = ChloeColors.OnSurfaceDim)
+                        Text(
+                            if (useIntiface) intifaceStatus ?: "Waiting for Intiface ..."
+                            else "Scanning for devices...",
+                            color = ChloeColors.OnSurfaceDim
+                        )
                     }
                     // Stable keys only: sorting by live RSSI reordered rows
                     // under the user's finger mid-scan (tap lands on the
@@ -1259,7 +1347,8 @@ private fun ControlsRow(
                                     fontWeight = if (device.isLovense) FontWeight.SemiBold else FontWeight.Normal
                                 )
                                 Text(
-                                    "${device.name} · ${device.rssi} dBm",
+                                    if (useIntiface) "Intiface device #${device.address}"
+                                    else "${device.name} · ${device.rssi} dBm",
                                     color = ChloeColors.OnSurfaceDim,
                                     fontSize = 11.sp
                                 )

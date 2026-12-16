@@ -52,7 +52,7 @@ enum class ConnectionState {
 // ---------------------------------------------------------------------------
 
 @SuppressLint("MissingPermission")
-class BleDeviceManager(private val context: Context) {
+class BleDeviceManager(private val context: Context) : HapticDevice {
 
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -66,9 +66,9 @@ class BleDeviceManager(private val context: Context) {
     @Volatile private var notifyCharacteristic: BluetoothGattCharacteristic? = null
 
     // State
-    @Volatile var connectionState: ConnectionState = ConnectionState.Disconnected
+    @Volatile override var connectionState: ConnectionState = ConnectionState.Disconnected
         private set
-    @Volatile var connectedDeviceName: String? = null
+    @Volatile override var connectedDeviceName: String? = null
         private set
     @Volatile var batteryLevel: Int = -1
         private set
@@ -138,8 +138,8 @@ class BleDeviceManager(private val context: Context) {
     private val reconnectRunnable = Runnable { attemptReconnect() }
 
     // Callbacks
-    var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
-    var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
+    override var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
+    override var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
     var onBatteryUpdate: ((Int) -> Unit)? = null
 
     // Known Lovense service/characteristic UUID sets.
@@ -205,7 +205,7 @@ class BleDeviceManager(private val context: Context) {
     // -----------------------------------------------------------------------
 
     /** Start scanning for BLE devices. Auto-stops after timeout. */
-    fun startScan(): Boolean {
+    override fun startScan(): Boolean {
         if (scanner == null || isScanning) return false
         discoveredDevices.clear()
 
@@ -226,7 +226,7 @@ class BleDeviceManager(private val context: Context) {
     }
 
     /** Stop scanning. */
-    fun stopScan() {
+    override fun stopScan() {
         if (!isScanning) return
         try {
             scanner?.stopScan(scanCallback)
@@ -234,7 +234,7 @@ class BleDeviceManager(private val context: Context) {
         isScanning = false
     }
 
-    fun getDiscoveredDevices(): List<BleDeviceInfo> = discoveredDevices.values.toList()
+    override fun getDiscoveredDevices(): List<BleDeviceInfo> = discoveredDevices.values.toList()
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -276,7 +276,7 @@ class BleDeviceManager(private val context: Context) {
     // -----------------------------------------------------------------------
 
     /** Connect to a device by address. */
-    fun connect(address: String): Boolean {
+    override fun connect(address: String): Boolean {
         synchronized(writeLock) {
             handler.removeCallbacks(reconnectRunnable)
             userRequestedDisconnect = false
@@ -362,7 +362,7 @@ class BleDeviceManager(private val context: Context) {
     }
 
     /** Disconnect from the current device. */
-    fun disconnect() {
+    override fun disconnect() {
         synchronized(writeLock) {
             Log.d("ChloeVibes", "BLE disconnecting from device: ${connectedDeviceName ?: "unknown"}")
             userRequestedDisconnect = true
@@ -810,7 +810,7 @@ class BleDeviceManager(private val context: Context) {
     }
 
     /** Whether connected device supports dual motors (Edge, etc). */
-    @Volatile var isDualMotor: Boolean = false
+    @Volatile override var isDualMotor: Boolean = false
         private set
 
     // Device-class feel: linear 0–1 → ERM is not equal body sensation.
@@ -843,7 +843,7 @@ class BleDeviceManager(private val context: Context) {
      * Maps to Lovense protocol: Vibrate:X; where X is 0-20.
      * Uses first-order noise-shaped dithering for sub-step resolution.
      */
-    fun setIntensity(level: Float) {
+    override fun setIntensity(level: Float) {
         if (connectionState != ConnectionState.Ready) return
         val continuous = shapeForMotor(level) * 20f
         // Below half a Domi step: hard zero. Noise-shaped dither error from
@@ -873,7 +873,7 @@ class BleDeviceManager(private val context: Context) {
      * @param motor1 primary motor intensity (0.0 - 1.0)
      * @param motor2 secondary motor intensity (0.0 - 1.0)
      */
-    fun setDualIntensity(motor1: Float, motor2: Float) {
+    override fun setDualIntensity(motor1: Float, motor2: Float) {
         if (connectionState != ConnectionState.Ready) return
         if (isDualMotor) {
             val cont1 = shapeForMotor(motor1) * 20f
@@ -914,7 +914,7 @@ class BleDeviceManager(private val context: Context) {
      * Stop commands replace any pending vibrate so a safety path cannot be
      * overwritten by a stale intensity still sitting in the write queue.
      */
-    fun stopMotors() {
+    override fun stopMotors() {
         ditherErrorMain = 0f
         ditherErrorMotor1 = 0f
         ditherErrorMotor2 = 0f

@@ -105,7 +105,9 @@ data class ProcessingParams(
     val climaxTeaseDrop: Float = 0.35f,
     val climaxSurgeBoost: Float = 0.5f,
     val climaxPulseDepth: Float = 0.18f,
-    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave
+    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave,
+    /** Soft voice-follow (EroAud): no beat bursts, gentle rise on every jump. */
+    val flowMode: Boolean = false
 )
 
 // ---------------------------------------------------------------------------
@@ -320,7 +322,8 @@ class AudioCaptureManager(private val context: Context) {
             climaxTeaseDrop = preset.climaxTeaseDrop,
             climaxSurgeBoost = preset.climaxSurgeBoost,
             climaxPulseDepth = preset.climaxPulseDepth,
-            climaxPattern = preset.climaxPattern
+            climaxPattern = preset.climaxPattern,
+            flowMode = preset.flowMode
         ))
     }
 
@@ -875,6 +878,11 @@ class AudioCaptureManager(private val context: Context) {
                 isOnset = false
             }
 
+            // Flow mode (EroAud): follow the voice by level only. Beat onsets would
+            // re-fire the envelope as bursts on every breath and syllable.
+            state.envelope.flowMode = params.flowMode
+            if (params.flowMode) isOnset = false
+
             // Step 5: Envelope
             val envelopeOutput = state.envelope.drive(
                 gateOpen = gateOpen,
@@ -944,7 +952,7 @@ class AudioCaptureManager(private val context: Context) {
             outputLevel = if (silenceClass || targetOutput <= 0.001f) {
                 0f
             } else {
-                smoothOutput(outputLevel, targetOutput, deltaTimeS, params.outputSlewMs)
+                smoothOutput(outputLevel, targetOutput, deltaTimeS, params.outputSlewMs, params.flowMode)
             }
             val finalOutput = outputLevel.coerceIn(0f, sanitizeUnit(params.maxVibe))
             state.lastFinalOutput = finalOutput
@@ -964,7 +972,7 @@ class AudioCaptureManager(private val context: Context) {
                 finalOutput * trebleWeight
             }
             outputLevel2 = if (silenceClass || motor2Target <= 0.001f) 0f else
-                smoothOutput(outputLevel2, motor2Target, deltaTimeS, params.outputSlewMs)
+                smoothOutput(outputLevel2, motor2Target, deltaTimeS, params.outputSlewMs, params.flowMode)
             val motor2Final = outputLevel2.coerceIn(0f, sanitizeUnit(params.maxVibe))
             if (running && outputDispatch.shouldSend(finalOutput, motor2Final)) {
                 if (diagnosticsEnabled) diagnosticDispatches++
@@ -1093,15 +1101,21 @@ internal fun mapOutput(
  * Asymmetric output slew: rises fast (slewMs * 0.35, or 0.15 on large jumps)
  * and falls slower (slewMs), matching the Rust desktop output stage so the
  * haptic "pump" feel is identical on both platforms.
+ *
+ * Flow mode (EroAud) has no punch path: every rise, large or small, takes
+ * slewMs * 0.5 so sudden increases still ramp in softly.
  */
 private fun smoothOutput(
     current: Float,
     target: Float,
     deltaTimeS: Float,
-    slewMs: Float
+    slewMs: Float,
+    flowMode: Boolean = false
 ): Float {
     val jumpUp = target - current
-    val upMs = if (jumpUp > 0.25f) {
+    val upMs = if (flowMode) {
+        (slewMs * 0.5f).coerceAtLeast(1f)
+    } else if (jumpUp > 0.25f) {
         (slewMs * 0.15f).coerceIn(1f, 12f)
     } else {
         (slewMs * 0.35f).coerceAtLeast(1f)
