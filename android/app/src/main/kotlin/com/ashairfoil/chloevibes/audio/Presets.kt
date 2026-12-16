@@ -66,7 +66,10 @@ data class Preset(
     val climaxTeaseDrop: Float = 0.35f,
     val climaxSurgeBoost: Float = 0.5f,
     val climaxPulseDepth: Float = 0.18f,
-    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave
+    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave,
+
+    /** Soft voice-follow: no beat bursts, no sustain dropouts, gentle rises. */
+    val flowMode: Boolean = false
 )
 
 // ---------------------------------------------------------------------------
@@ -74,6 +77,8 @@ data class Preset(
 // ---------------------------------------------------------------------------
 
 enum class PresetCategory(val label: String) {
+    /** Voice / ASMR -- follows speech, breath and moans with soft, flowing ramps */
+    EroAud("EROAUD"),
     /** Starting points / neutral */
     Init("INIT"),
     /** Tracks beats/drums -- short, punchy envelopes */
@@ -86,7 +91,7 @@ enum class PresetCategory(val label: String) {
     Effect("FX");
 
     companion object {
-        fun all(): List<PresetCategory> = listOf(Init, Percussion, Musical, Bass, Effect)
+        fun all(): List<PresetCategory> = listOf(EroAud, Init, Percussion, Musical, Bass, Effect)
     }
 }
 
@@ -95,6 +100,39 @@ enum class PresetCategory(val label: String) {
 // ---------------------------------------------------------------------------
 
 fun factoryPresets(): List<Preset> = listOf(
+    // === EROAUD ===
+    // Voice-only follower for ASMR: whispers, breath, moans. Band-passes the
+    // speech core (500 Hz - 2 kHz) so bass/rumble and hiss are ignored, then
+    // follows the level smoothly: ~0.25 s to swell, ~0.85 s to fade, never a
+    // beat-driven pulse. Flow mode removes the engine's punch-on-big-jump,
+    // random 100 ms dropouts and sustain wobble. Android-only (no Rust twin).
+    Preset(
+        name = "EroAud",
+        description = "Voice, breath and moans only -- soft, flowing swells, no sharp hits",
+        category = PresetCategory.EroAud,
+        mainVolume = 1.80f,
+        frequencyMode = FrequencyMode.BandPass,
+        targetFrequency = 1000f,
+        gateThreshold = 0.07f,
+        autoGateAmount = 0f,
+        gateSmoothing = 0.92f,
+        thresholdKnee = 0.15f,
+        triggerMode = TriggerMode.Dynamic,
+        binaryLevel = 0.80f,
+        hybridBlend = 0.50f,
+        dynamicCurve = 0.90f,
+        attackMs = 160f,
+        decayMs = 220f,
+        sustainLevel = 0.95f,
+        releaseMs = 700f,
+        attackCurve = 1.0f,
+        decayCurve = 1.0f,
+        releaseCurve = 1.6f,
+        minVibe = 0f,
+        maxVibe = 0.85f,
+        outputSlewMs = 300f,
+        flowMode = true
+    ),
     // === INIT ===
     // Flagship: bass-drum BOOM — instant peak, long natural decay, near-zero floor.
     Preset(
