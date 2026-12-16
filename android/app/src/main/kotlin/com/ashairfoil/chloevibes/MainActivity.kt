@@ -108,6 +108,9 @@ class MainActivity : ComponentActivity() {
         intifaceManager = chloeVibesApplication.intifaceManager
         uiState.useIntiface = chloeVibesApplication.useIntiface
         uiState.intifaceUrl = intifaceManager.serverUrl
+        uiState.motor1Enabled = intifaceManager.motor1Enabled
+        uiState.motor2Enabled = intifaceManager.motor2Enabled
+        uiState.deviceIsDual = activeDevice.isDualMotor
         uiState.connectionState = activeDevice.connectionState
         uiState.connectedDeviceName = activeDevice.connectedDeviceName
         uiState.batteryLevel = bleDeviceManager.batteryLevel
@@ -130,6 +133,7 @@ class MainActivity : ComponentActivity() {
             handler.post {
                 uiState.connectionState = state
                 uiState.connectedDeviceName = activeDevice.connectedDeviceName
+                uiState.deviceIsDual = activeDevice.isDualMotor
             }
         }
         bleDeviceManager.onDeviceDiscovered = onDiscovered
@@ -196,6 +200,15 @@ class MainActivity : ComponentActivity() {
                         uiState.connectedDeviceName = activeDevice.connectedDeviceName
                         uiState.intifaceStatus = null
                         discoveredDevices.clear()
+                    },
+                    onMotorEnabledChanged = { motor, enabled ->
+                        if (motor == 1) {
+                            intifaceManager.motor1Enabled = enabled
+                            uiState.motor1Enabled = enabled
+                        } else {
+                            intifaceManager.motor2Enabled = enabled
+                            uiState.motor2Enabled = enabled
+                        }
                     },
                     onIntifaceUrlChanged = { url ->
                         uiState.intifaceUrl = url

@@ -82,6 +82,23 @@ class IntifaceDeviceManager(context: Context) : HapticDevice {
             prefs.edit().putString(PREF_URL, field).apply()
         }
 
+    /** Per-motor switches for two-motor toys. Motor 1 = first actuator, Motor 2 = the rest. */
+    @Volatile
+    var motor1Enabled: Boolean = prefs.getBoolean(PREF_MOTOR1, true)
+        set(value) {
+            field = value
+            prefs.edit().putBoolean(PREF_MOTOR1, value).apply()
+            resendLevels()
+        }
+
+    @Volatile
+    var motor2Enabled: Boolean = prefs.getBoolean(PREF_MOTOR2, true)
+        set(value) {
+            field = value
+            prefs.edit().putBoolean(PREF_MOTOR2, value).apply()
+            resendLevels()
+        }
+
     @Volatile
     override var connectionState: ConnectionState = ConnectionState.Disconnected
         private set
@@ -428,6 +445,20 @@ class IntifaceDeviceManager(context: Context) : HapticDevice {
 
     private val flushRunnable = Runnable { flush() }
 
+    /** Re-send the current levels right away (used when a motor switch changes). */
+    private fun resendLevels() {
+        synchronized(lock) {
+            lastSent1 = -1
+            lastSent2 = -1
+            if (connectionState != ConnectionState.Ready || selected == null) return
+            hasPending = true
+            if (!flushScheduled) {
+                flushScheduled = true
+                workerHandler.post(flushRunnable)
+            }
+        }
+    }
+
     /** Sends the newest pending level, at most one command per [MIN_SEND_INTERVAL_MS]. */
     private fun flush() {
         synchronized(lock) {
@@ -447,8 +478,8 @@ class IntifaceDeviceManager(context: Context) : HapticDevice {
                 workerHandler.postDelayed(flushRunnable, wait)
                 return
             }
-            val q1 = (pending1 * 100f).roundToInt()
-            val q2 = (pending2 * 100f).roundToInt()
+            val q1 = if (motor1Enabled) (pending1 * 100f).roundToInt() else 0
+            val q2 = if (motor2Enabled) (pending2 * 100f).roundToInt() else 0
             hasPending = false
             if (q1 == lastSent1 && q2 == lastSent2) return
             lastSent1 = q1
@@ -487,6 +518,8 @@ class IntifaceDeviceManager(context: Context) : HapticDevice {
         const val DEFAULT_URL = "ws://127.0.0.1:12345"
         const val PREFS_NAME = "chloevibes_intiface"
         const val PREF_URL = "server_url"
+        const val PREF_MOTOR1 = "motor1_enabled"
+        const val PREF_MOTOR2 = "motor2_enabled"
         const val MIN_SEND_INTERVAL_MS = 25L
     }
 }
