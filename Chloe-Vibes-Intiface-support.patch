@@ -1,0 +1,1071 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 69a9308..35bfa73 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -67,6 +67,9 @@ dependencies {
+     // Core
+     implementation("androidx.core:core-ktx:1.15.0")
+ 
++    // Websocket client for the Intiface (Buttplug) backend
++    implementation("com.squareup.okhttp3:okhttp:4.12.0")
++
+     // Unit tests
+     testImplementation("org.junit.jupiter:junit-jupiter-api:5.11.4")
+     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.11.4")
+diff --git a/android/app/proguard-rules.pro b/android/app/proguard-rules.pro
+index cb20e1e..3b58e9e 100644
+--- a/android/app/proguard-rules.pro
++++ b/android/app/proguard-rules.pro
+@@ -4,3 +4,9 @@
+ 
+ # Keep Compose runtime
+ -keep class androidx.compose.** { *; }
++
++# OkHttp (Intiface websocket client): optional TLS providers are not bundled
++-dontwarn okhttp3.internal.platform.**
++-dontwarn org.conscrypt.**
++-dontwarn org.bouncycastle.**
++-dontwarn org.openjsse.**
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index b0164d8..7ad1145 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -24,6 +24,9 @@
+         android:maxSdkVersion="30" />
+ 
+     <!-- Audio capture (Visualizer API + mic fallback) -->
++    <!-- Only used to reach the Intiface server address the user types in
++         (ws://127.0.0.1:12345 for Intiface Central on this phone). -->
++    <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+ 
+@@ -35,6 +38,7 @@
+     <application
+         android:name=".ChloeVibesApplication"
+         android:allowBackup="false"
++        android:usesCleartextTraffic="true"
+         android:label="@string/app_name"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher"
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ChloeVibesApplication.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ChloeVibesApplication.kt
+index 036105a..62d268a 100644
+--- a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ChloeVibesApplication.kt
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ChloeVibesApplication.kt
+@@ -9,6 +9,8 @@ import com.ashairfoil.chloevibes.audio.AudioCaptureManager
+ import com.ashairfoil.chloevibes.audio.AudioSourceMode
+ import com.ashairfoil.chloevibes.device.BleDeviceManager
+ import com.ashairfoil.chloevibes.device.ConnectionState
++import com.ashairfoil.chloevibes.device.HapticDevice
++import com.ashairfoil.chloevibes.device.IntifaceDeviceManager
+ import kotlin.math.roundToInt
+ 
+ /** UI-facing safety snapshot for the primary audio path and emergency stop. */
+@@ -23,6 +25,17 @@ class ChloeVibesApplication : Application() {
+         private set
+     lateinit var bleDeviceManager: BleDeviceManager
+         private set
++    lateinit var intifaceManager: IntifaceDeviceManager
++        private set
++
++    /** True = route output through Intiface (any toy); false = direct Lovense BLE. */
++    @Volatile
++    var useIntiface = false
++        private set
++
++    /** The backend that currently receives audio-driven output. */
++    val activeDevice: HapticDevice
++        get() = if (useIntiface) intifaceManager else bleDeviceManager
+ 
+     private val outputLock = Any()
+     private var diagnosticsEnabled = false
+@@ -72,6 +85,8 @@ class ChloeVibesApplication : Application() {
+             android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+         audioCaptureManager = AudioCaptureManager(applicationContext)
+         bleDeviceManager = BleDeviceManager(applicationContext)
++        intifaceManager = IntifaceDeviceManager(applicationContext)
++        useIntiface = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_USE_INTIFACE, false)
+ 
+         // The Application owns the only audio-to-device route. This prevents
+         // an Activity callback from racing a bound companion session.
+@@ -81,17 +96,17 @@ class ChloeVibesApplication : Application() {
+             synchronized(outputLock) {
+                 logOutputRouteLocked(output, output)
+                 if (outputOwner != OutputOwner.Audio) return@synchronized
+-                bleDeviceManager.setIntensity(output)
++                activeDevice.setIntensity(output)
+             }
+         }
+         audioCaptureManager.onDualOutputUpdate = { motor1, motor2 ->
+             synchronized(outputLock) {
+                 logOutputRouteLocked(motor1, motor2)
+                 if (outputOwner != OutputOwner.Audio) return@synchronized
+-                if (bleDeviceManager.isDualMotor) {
+-                    bleDeviceManager.setDualIntensity(motor1, motor2)
++                if (activeDevice.isDualMotor) {
++                    activeDevice.setDualIntensity(motor1, motor2)
+                 } else {
+-                    bleDeviceManager.setIntensity(motor1)
++                    activeDevice.setIntensity(motor1)
+                 }
+             }
+         }
+@@ -107,13 +122,29 @@ class ChloeVibesApplication : Application() {
+ 
+     fun currentSafetyUiState(): SafetyUiState = safetyUiState
+ 
++    /**
++     * Switch between direct Lovense BLE and Intiface. The outgoing backend is
++     * zeroed and disconnected first so a toy is never left running.
++     */
++    fun setUseIntiface(enabled: Boolean) {
++        synchronized(outputLock) {
++            if (useIntiface == enabled) return
++            stopMotorsSafely()
++            runCatching { activeDevice.disconnect() }
++            isCompanionArmed = false
++            useIntiface = enabled
++            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
++                .putBoolean(PREF_USE_INTIFACE, enabled).apply()
++        }
++    }
++
+     private fun logOutputRouteLocked(motor1: Float, motor2: Float) {
+         if (!diagnosticsEnabled) return
+         val now = SystemClock.elapsedRealtime()
+         if (now - diagnosticLastRouteMs < 2_000L) return
+         diagnosticLastRouteMs = now
+         Log.d("ChloeVibes-Output", "Output route: owner=$outputOwner " +
+-            "connection=${bleDeviceManager.connectionState} dual=${bleDeviceManager.isDualMotor} " +
++            "connection=${activeDevice.connectionState} dual=${activeDevice.isDualMotor} " +
+             "generated=$motor1,$motor2 allowed=${outputOwner == OutputOwner.Audio}")
+     }
+ 
+@@ -223,7 +254,7 @@ class ChloeVibesApplication : Application() {
+         val stopProducer: Boolean
+         val acquired: Boolean
+         synchronized(outputLock) {
+-            if (!isCompanionArmed || bleDeviceManager.connectionState != ConnectionState.Ready) {
++            if (!isCompanionArmed || activeDevice.connectionState != ConnectionState.Ready) {
+                 return false
+             }
+             // Companion owns the device: disarm audio dead-man so it cannot
+@@ -251,12 +282,12 @@ class ChloeVibesApplication : Application() {
+             if (outputOwner != OutputOwner.Companion || companionSessionId != sessionId) {
+                 return@synchronized false
+             }
+-            if (bleDeviceManager.connectionState != ConnectionState.Ready) {
++            if (activeDevice.connectionState != ConnectionState.Ready) {
+                 stopMotorsSafely()
+                 return@synchronized false
+             }
+             runCatching {
+-                bleDeviceManager.setIntensity(
++                activeDevice.setIntensity(
+                     HereSphereInversePositionScalarFallback.intensity(positionMilli)
+                 )
+             }.isSuccess
+@@ -289,7 +320,7 @@ class ChloeVibesApplication : Application() {
+             stopProducer = outputOwner == OutputOwner.Audio || audioCaptureManager.isRunning
+             outputOwner = OutputOwner.Idle
+             stopMotorsSafely()
+-            runCatching { bleDeviceManager.disconnect() }
++            runCatching { activeDevice.disconnect() }
+             isCompanionArmed = false
+         }
+         if (stopProducer) stopAudioProducerSafely()
+@@ -346,7 +377,7 @@ class ChloeVibesApplication : Application() {
+     }
+ 
+     private fun stopMotorsSafely(): Boolean =
+-        runCatching { bleDeviceManager.stopMotors() }.isSuccess
++        runCatching { activeDevice.stopMotors() }.isSuccess
+ 
+     private enum class OutputOwner {
+         Idle,
+@@ -356,6 +387,8 @@ class ChloeVibesApplication : Application() {
+ 
+     private companion object {
+         const val NO_SESSION = Long.MIN_VALUE
++        const val PREFS_NAME = "chloevibes_prefs"
++        const val PREF_USE_INTIFACE = "use_intiface"
+     }
+ }
+ 
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/MainActivity.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/MainActivity.kt
+index 4041357..d47218e 100644
+--- a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/MainActivity.kt
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/MainActivity.kt
+@@ -28,6 +28,9 @@ import com.ashairfoil.chloevibes.audio.NUM_BANDS
+ import com.ashairfoil.chloevibes.audio.findPreset
+ import com.ashairfoil.chloevibes.device.BleDeviceInfo
+ import com.ashairfoil.chloevibes.device.BleDeviceManager
++import com.ashairfoil.chloevibes.device.ConnectionState
++import com.ashairfoil.chloevibes.device.HapticDevice
++import com.ashairfoil.chloevibes.device.IntifaceDeviceManager
+ import com.ashairfoil.chloevibes.ui.ChloeVibesTheme
+ import com.ashairfoil.chloevibes.ui.MainScreen
+ import com.ashairfoil.chloevibes.ui.MainScreenState
+@@ -37,6 +40,8 @@ class MainActivity : ComponentActivity() {
+     private lateinit var chloeVibesApplication: ChloeVibesApplication
+     private lateinit var audioCaptureManager: AudioCaptureManager
+     private lateinit var bleDeviceManager: BleDeviceManager
++    private lateinit var intifaceManager: IntifaceDeviceManager
++    private val activeDevice: HapticDevice get() = chloeVibesApplication.activeDevice
+     private val uiState = MainScreenState()
+     private val handler = Handler(Looper.getMainLooper())
+     private val discoveredDevices = mutableStateListOf<BleDeviceInfo>()
+@@ -100,13 +105,16 @@ class MainActivity : ComponentActivity() {
+         audioCaptureManager = chloeVibesApplication.audioCaptureManager
+         uiState.audioSource = audioCaptureManager.sourceMode
+         bleDeviceManager = chloeVibesApplication.bleDeviceManager
+-        uiState.connectionState = bleDeviceManager.connectionState
+-        uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
++        intifaceManager = chloeVibesApplication.intifaceManager
++        uiState.useIntiface = chloeVibesApplication.useIntiface
++        uiState.intifaceUrl = intifaceManager.serverUrl
++        uiState.connectionState = activeDevice.connectionState
++        uiState.connectedDeviceName = activeDevice.connectedDeviceName
+         uiState.batteryLevel = bleDeviceManager.batteryLevel
+-        discoveredDevices.addAll(bleDeviceManager.getDiscoveredDevices())
++        discoveredDevices.addAll(activeDevice.getDiscoveredDevices())
+ 
+-        // Wire BLE callbacks
+-        bleDeviceManager.onDeviceDiscovered = { device ->
++        // Wire device callbacks (same UI handlers for BLE and Intiface)
++        val onDiscovered: (BleDeviceInfo) -> Unit = { device ->
+             handler.post {
+                 // Replace-or-add so late-arriving names and fresher RSSI
+                 // readings update the entry instead of being dropped.
+@@ -118,12 +126,17 @@ class MainActivity : ComponentActivity() {
+                 }
+             }
+         }
+-        bleDeviceManager.onConnectionStateChanged = { state ->
++        val onStateChanged: (ConnectionState) -> Unit = { state ->
+             handler.post {
+                 uiState.connectionState = state
+-                uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
++                uiState.connectedDeviceName = activeDevice.connectedDeviceName
+             }
+         }
++        bleDeviceManager.onDeviceDiscovered = onDiscovered
++        bleDeviceManager.onConnectionStateChanged = onStateChanged
++        intifaceManager.onDeviceDiscovered = onDiscovered
++        intifaceManager.onConnectionStateChanged = onStateChanged
++        intifaceManager.onStatusMessage = { message -> handler.post { uiState.intifaceStatus = message } }
+         bleDeviceManager.onBatteryUpdate = { level ->
+             handler.post { uiState.batteryLevel = level }
+         }
+@@ -170,11 +183,23 @@ class MainActivity : ComponentActivity() {
+                     onScanDevices = { scanForDevices() },
+                     onConnectDevice = { address ->
+                         chloeVibesApplication.armConnectedDeviceForCompanion()
+-                        bleDeviceManager.connect(address)
++                        activeDevice.connect(address)
+                     },
+                     onDisconnectDevice = {
+                         chloeVibesApplication.disarmCompanion()
+-                        bleDeviceManager.disconnect()
++                        activeDevice.disconnect()
++                    },
++                    onDeviceModeChanged = { intiface ->
++                        chloeVibesApplication.setUseIntiface(intiface)
++                        uiState.useIntiface = intiface
++                        uiState.connectionState = activeDevice.connectionState
++                        uiState.connectedDeviceName = activeDevice.connectedDeviceName
++                        uiState.intifaceStatus = null
++                        discoveredDevices.clear()
++                    },
++                    onIntifaceUrlChanged = { url ->
++                        uiState.intifaceUrl = url
++                        intifaceManager.serverUrl = url
+                     },
+                     onClimaxReset = {
+                         audioCaptureManager.requestClimaxReset()
+@@ -218,6 +243,9 @@ class MainActivity : ComponentActivity() {
+         bleDeviceManager.onDeviceDiscovered = null
+         bleDeviceManager.onConnectionStateChanged = null
+         bleDeviceManager.onBatteryUpdate = null
++        intifaceManager.onDeviceDiscovered = null
++        intifaceManager.onConnectionStateChanged = null
++        intifaceManager.onStatusMessage = null
+         chloeVibesApplication.onSafetyStateChanged = null
+         if (isFinishing) chloeVibesApplication.disconnectIfNoCompanionSession()
+         super.onDestroy()
+@@ -334,6 +362,12 @@ class MainActivity : ComponentActivity() {
+     // -----------------------------------------------------------------------
+ 
+     private fun scanForDevices() {
++        if (chloeVibesApplication.useIntiface) {
++            // Intiface mode talks to a websocket, not Bluetooth: no BLE permissions needed.
++            discoveredDevices.clear()
++            intifaceManager.startScan()
++            return
++        }
+         val needed = mutableListOf<String>()
+ 
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/BleDeviceManager.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/BleDeviceManager.kt
+index 6039243..ad785f2 100644
+--- a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/BleDeviceManager.kt
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/BleDeviceManager.kt
+@@ -52,7 +52,7 @@ enum class ConnectionState {
+ // ---------------------------------------------------------------------------
+ 
+ @SuppressLint("MissingPermission")
+-class BleDeviceManager(private val context: Context) {
++class BleDeviceManager(private val context: Context) : HapticDevice {
+ 
+     private val bluetoothManager: BluetoothManager? =
+         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+@@ -66,9 +66,9 @@ class BleDeviceManager(private val context: Context) {
+     @Volatile private var notifyCharacteristic: BluetoothGattCharacteristic? = null
+ 
+     // State
+-    @Volatile var connectionState: ConnectionState = ConnectionState.Disconnected
++    @Volatile override var connectionState: ConnectionState = ConnectionState.Disconnected
+         private set
+-    @Volatile var connectedDeviceName: String? = null
++    @Volatile override var connectedDeviceName: String? = null
+         private set
+     @Volatile var batteryLevel: Int = -1
+         private set
+@@ -138,8 +138,8 @@ class BleDeviceManager(private val context: Context) {
+     private val reconnectRunnable = Runnable { attemptReconnect() }
+ 
+     // Callbacks
+-    var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
+-    var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
++    override var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
++    override var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
+     var onBatteryUpdate: ((Int) -> Unit)? = null
+ 
+     // Known Lovense service/characteristic UUID sets.
+@@ -205,7 +205,7 @@ class BleDeviceManager(private val context: Context) {
+     // -----------------------------------------------------------------------
+ 
+     /** Start scanning for BLE devices. Auto-stops after timeout. */
+-    fun startScan(): Boolean {
++    override fun startScan(): Boolean {
+         if (scanner == null || isScanning) return false
+         discoveredDevices.clear()
+ 
+@@ -226,7 +226,7 @@ class BleDeviceManager(private val context: Context) {
+     }
+ 
+     /** Stop scanning. */
+-    fun stopScan() {
++    override fun stopScan() {
+         if (!isScanning) return
+         try {
+             scanner?.stopScan(scanCallback)
+@@ -234,7 +234,7 @@ class BleDeviceManager(private val context: Context) {
+         isScanning = false
+     }
+ 
+-    fun getDiscoveredDevices(): List<BleDeviceInfo> = discoveredDevices.values.toList()
++    override fun getDiscoveredDevices(): List<BleDeviceInfo> = discoveredDevices.values.toList()
+ 
+     private val scanCallback = object : ScanCallback() {
+         override fun onScanResult(callbackType: Int, result: ScanResult) {
+@@ -276,7 +276,7 @@ class BleDeviceManager(private val context: Context) {
+     // -----------------------------------------------------------------------
+ 
+     /** Connect to a device by address. */
+-    fun connect(address: String): Boolean {
++    override fun connect(address: String): Boolean {
+         synchronized(writeLock) {
+             handler.removeCallbacks(reconnectRunnable)
+             userRequestedDisconnect = false
+@@ -362,7 +362,7 @@ class BleDeviceManager(private val context: Context) {
+     }
+ 
+     /** Disconnect from the current device. */
+-    fun disconnect() {
++    override fun disconnect() {
+         synchronized(writeLock) {
+             Log.d("ChloeVibes", "BLE disconnecting from device: ${connectedDeviceName ?: "unknown"}")
+             userRequestedDisconnect = true
+@@ -810,7 +810,7 @@ class BleDeviceManager(private val context: Context) {
+     }
+ 
+     /** Whether connected device supports dual motors (Edge, etc). */
+-    @Volatile var isDualMotor: Boolean = false
++    @Volatile override var isDualMotor: Boolean = false
+         private set
+ 
+     // Device-class feel: linear 0–1 → ERM is not equal body sensation.
+@@ -843,7 +843,7 @@ class BleDeviceManager(private val context: Context) {
+      * Maps to Lovense protocol: Vibrate:X; where X is 0-20.
+      * Uses first-order noise-shaped dithering for sub-step resolution.
+      */
+-    fun setIntensity(level: Float) {
++    override fun setIntensity(level: Float) {
+         if (connectionState != ConnectionState.Ready) return
+         val continuous = shapeForMotor(level) * 20f
+         // Below half a Domi step: hard zero. Noise-shaped dither error from
+@@ -873,7 +873,7 @@ class BleDeviceManager(private val context: Context) {
+      * @param motor1 primary motor intensity (0.0 - 1.0)
+      * @param motor2 secondary motor intensity (0.0 - 1.0)
+      */
+-    fun setDualIntensity(motor1: Float, motor2: Float) {
++    override fun setDualIntensity(motor1: Float, motor2: Float) {
+         if (connectionState != ConnectionState.Ready) return
+         if (isDualMotor) {
+             val cont1 = shapeForMotor(motor1) * 20f
+@@ -914,7 +914,7 @@ class BleDeviceManager(private val context: Context) {
+      * Stop commands replace any pending vibrate so a safety path cannot be
+      * overwritten by a stale intensity still sitting in the write queue.
+      */
+-    fun stopMotors() {
++    override fun stopMotors() {
+         ditherErrorMain = 0f
+         ditherErrorMotor1 = 0f
+         ditherErrorMotor2 = 0f
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/HapticDevice.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/HapticDevice.kt
+new file mode 100644
+index 0000000..e09f114
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/HapticDevice.kt
+@@ -0,0 +1,28 @@
++// ==========================================================================
++// HapticDevice.kt -- Output backend abstraction
++//
++// Lets the audio pipeline drive either the built-in Lovense BLE backend
++// (BleDeviceManager) or the Intiface/Buttplug backend (IntifaceDeviceManager)
++// without knowing which one is active.
++// ==========================================================================
++
++package com.ashairfoil.chloevibes.device
++
++interface HapticDevice {
++    val connectionState: ConnectionState
++    val connectedDeviceName: String?
++    val isDualMotor: Boolean
++
++    var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)?
++    var onConnectionStateChanged: ((ConnectionState) -> Unit)?
++
++    fun startScan(): Boolean
++    fun stopScan()
++    fun getDiscoveredDevices(): List<BleDeviceInfo>
++    fun connect(address: String): Boolean
++    fun disconnect()
++
++    fun setIntensity(level: Float)
++    fun setDualIntensity(motor1: Float, motor2: Float)
++    fun stopMotors()
++}
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/IntifaceDeviceManager.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/IntifaceDeviceManager.kt
+new file mode 100644
+index 0000000..3654476
+--- /dev/null
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/device/IntifaceDeviceManager.kt
+@@ -0,0 +1,492 @@
++// ==========================================================================
++// IntifaceDeviceManager.kt -- Intiface / Buttplug output backend
++//
++// Mirrors how the Windows build works: Chloe Vibes -> Intiface -> toy.
++// Connects to an Intiface Central server over the Buttplug v3 websocket
++// protocol (default ws://127.0.0.1:12345, i.e. Intiface Central running on
++// this same phone; a PC's LAN address works too), lists whatever toys
++// Intiface supports, and sends vibration levels to the one the user picks.
++// ==========================================================================
++
++package com.ashairfoil.chloevibes.device
++
++import android.content.Context
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.SystemClock
++import android.util.Log
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.Response
++import okhttp3.WebSocket
++import okhttp3.WebSocketListener
++import org.json.JSONArray
++import org.json.JSONException
++import org.json.JSONObject
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.math.roundToInt
++
++/** Buttplug spec v3 JSON message builders (field names are PascalCase on the wire). */
++object ButtplugV3 {
++    const val MESSAGE_VERSION = 3
++
++    data class ScalarValue(val index: Int, val scalar: Double, val actuatorType: String)
++
++    private fun wrap(type: String, body: JSONObject): String =
++        JSONArray().put(JSONObject().put(type, body)).toString()
++
++    fun requestServerInfo(id: Int, clientName: String): String = wrap(
++        "RequestServerInfo",
++        JSONObject().put("Id", id).put("ClientName", clientName).put("MessageVersion", MESSAGE_VERSION)
++    )
++
++    fun startScanning(id: Int): String = wrap("StartScanning", JSONObject().put("Id", id))
++    fun stopScanning(id: Int): String = wrap("StopScanning", JSONObject().put("Id", id))
++    fun requestDeviceList(id: Int): String = wrap("RequestDeviceList", JSONObject().put("Id", id))
++    fun stopAllDevices(id: Int): String = wrap("StopAllDevices", JSONObject().put("Id", id))
++    fun ping(id: Int): String = wrap("Ping", JSONObject().put("Id", id))
++
++    fun stopDeviceCmd(id: Int, deviceIndex: Int): String =
++        wrap("StopDeviceCmd", JSONObject().put("Id", id).put("DeviceIndex", deviceIndex))
++
++    fun scalarCmd(id: Int, deviceIndex: Int, scalars: List<ScalarValue>): String {
++        val array = JSONArray()
++        for (s in scalars) {
++            array.put(
++                JSONObject()
++                    .put("Index", s.index)
++                    .put("Scalar", s.scalar)
++                    .put("ActuatorType", s.actuatorType)
++            )
++        }
++        return wrap(
++            "ScalarCmd",
++            JSONObject().put("Id", id).put("DeviceIndex", deviceIndex).put("Scalars", array)
++        )
++    }
++}
++
++class IntifaceDeviceManager(context: Context) : HapticDevice {
++
++    private data class Actuator(val index: Int, val type: String)
++    private data class IntifaceDevice(val index: Int, val name: String, val actuators: List<Actuator>)
++
++    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++
++    /** Server address, persisted. Must start with ws:// or wss://. */
++    @Volatile
++    var serverUrl: String = prefs.getString(PREF_URL, DEFAULT_URL) ?: DEFAULT_URL
++        set(value) {
++            field = value.trim()
++            prefs.edit().putString(PREF_URL, field).apply()
++        }
++
++    @Volatile
++    override var connectionState: ConnectionState = ConnectionState.Disconnected
++        private set
++
++    @Volatile
++    override var connectedDeviceName: String? = null
++        private set
++
++    override val isDualMotor: Boolean
++        get() = (selected?.actuators?.size ?: 0) >= 2
++
++    override var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
++    override var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
++
++    /** Human-readable status / error line for the UI (null clears it). */
++    @Volatile
++    var onStatusMessage: ((String?) -> Unit)? = null
++
++    private val client = OkHttpClient.Builder()
++        .connectTimeout(5, TimeUnit.SECONDS)
++        .readTimeout(0, TimeUnit.MILLISECONDS)
++        .pingInterval(15, TimeUnit.SECONDS)
++        .build()
++
++    private val worker = HandlerThread("IntifaceOut").apply { start() }
++    private val workerHandler = Handler(worker.looper)
++
++    private val lock = Any()
++    private val messageId = AtomicInteger(2) // 1 is reserved for the handshake
++
++    // --- guarded by lock ---
++    private var socket: WebSocket? = null
++    private var socketEpoch = 0
++    private var handshakeDone = false
++    private val devices = LinkedHashMap<Int, IntifaceDevice>()
++    @Volatile
++    private var selected: IntifaceDevice? = null
++    private var pending1 = 0f
++    private var pending2 = 0f
++    private var hasPending = false
++    private var flushScheduled = false
++    private var lastSent1 = -1
++    private var lastSent2 = -1
++    private var lastSendMs = 0L
++    private var pingRunnable: Runnable? = null
++
++    private fun nextId(): Int = messageId.getAndUpdate { if (it >= Int.MAX_VALUE - 1) 2 else it + 1 }
++
++    private fun postStatus(message: String?) {
++        onStatusMessage?.invoke(message)
++    }
++
++    // -----------------------------------------------------------------------
++    // Scan / connect
++    // -----------------------------------------------------------------------
++
++    /**
++     * "Scan" in Intiface mode: open the websocket to the server if needed,
++     * then ask Intiface to scan and list its devices.
++     */
++    override fun startScan(): Boolean = synchronized(lock) {
++        val ws = socket
++        if (ws == null) {
++            openSocketLocked()
++        } else {
++            if (handshakeDone) {
++                ws.send(ButtplugV3.requestDeviceList(nextId()))
++                ws.send(ButtplugV3.startScanning(nextId()))
++            }
++            true
++        }
++    }
++
++    override fun stopScan() {
++        synchronized(lock) {
++            if (handshakeDone) socket?.send(ButtplugV3.stopScanning(nextId()))
++        }
++    }
++
++    override fun getDiscoveredDevices(): List<BleDeviceInfo> = synchronized(lock) {
++        devices.values.map { it.toInfo() }
++    }
++
++    /** [address] is the Intiface device index as a string. */
++    override fun connect(address: String): Boolean {
++        val index = address.toIntOrNull() ?: return false
++        val device = synchronized(lock) {
++            val found = devices[index]
++            val ws = socket
++            if (found == null || ws == null) {
++                null
++            } else {
++                selected = found
++                connectedDeviceName = found.name
++                connectionState = ConnectionState.Ready
++                resetOutputLocked()
++                if (handshakeDone) ws.send(ButtplugV3.stopScanning(nextId()))
++                found
++            }
++        } ?: return false
++        postStatus("Using ${device.name} via Intiface")
++        onConnectionStateChanged?.invoke(ConnectionState.Ready)
++        return true
++    }
++
++    override fun disconnect() {
++        val ws = synchronized(lock) {
++            val current = socket
++            if (current != null) {
++                selected?.let { current.send(ButtplugV3.stopDeviceCmd(nextId(), it.index)) }
++                current.send(ButtplugV3.stopAllDevices(nextId()))
++            }
++            teardownLocked()
++            current
++        }
++        ws?.close(1000, "client disconnect")
++        postStatus(null)
++        onConnectionStateChanged?.invoke(ConnectionState.Disconnected)
++    }
++
++    private fun openSocketLocked(): Boolean {
++        val url = serverUrl
++        if (!(url.startsWith("ws://") || url.startsWith("wss://"))) {
++            postStatus("Address must start with ws:// (example: ws://127.0.0.1:12345)")
++            return false
++        }
++        val request = try {
++            Request.Builder().url(url).build()
++        } catch (e: IllegalArgumentException) {
++            postStatus("Invalid address: $url")
++            return false
++        }
++        socketEpoch++
++        handshakeDone = false
++        devices.clear()
++        selected = null
++        connectionState = ConnectionState.Connecting
++        postStatus("Connecting to $url ...")
++        socket = client.newWebSocket(request, Listener(socketEpoch))
++        return true
++    }
++
++    /** Reset all state to "no socket, no device". Caller holds [lock]. */
++    private fun teardownLocked() {
++        socketEpoch++ // makes any late callbacks from the old socket stale
++        socket = null
++        handshakeDone = false
++        devices.clear()
++        selected = null
++        connectedDeviceName = null
++        connectionState = ConnectionState.Disconnected
++        resetOutputLocked()
++        pingRunnable?.let { workerHandler.removeCallbacks(it) }
++        pingRunnable = null
++    }
++
++    private fun resetOutputLocked() {
++        hasPending = false
++        pending1 = 0f
++        pending2 = 0f
++        lastSent1 = -1
++        lastSent2 = -1
++    }
++
++    private fun handleSocketGone(epoch: Int, message: String) {
++        synchronized(lock) {
++            if (epoch != socketEpoch) return
++            teardownLocked()
++        }
++        postStatus(message)
++        onConnectionStateChanged?.invoke(ConnectionState.Disconnected)
++    }
++
++    // -----------------------------------------------------------------------
++    // Incoming messages
++    // -----------------------------------------------------------------------
++
++    private inner class Listener(private val epoch: Int) : WebSocketListener() {
++        override fun onOpen(webSocket: WebSocket, response: Response) {
++            synchronized(lock) {
++                if (epoch != socketEpoch) {
++                    webSocket.close(1000, null)
++                    return
++                }
++            }
++            webSocket.send(ButtplugV3.requestServerInfo(1, CLIENT_NAME))
++        }
++
++        override fun onMessage(webSocket: WebSocket, text: String) {
++            synchronized(lock) { if (epoch != socketEpoch) return }
++            handleMessage(webSocket, epoch, text)
++        }
++
++        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
++            webSocket.close(1000, null)
++        }
++
++        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
++            handleSocketGone(epoch, "Intiface closed the connection")
++        }
++
++        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
++            Log.w(TAG, "Intiface socket failure", t)
++            handleSocketGone(
++                epoch,
++                "Can't reach Intiface at $serverUrl (${t.message ?: t.javaClass.simpleName}). " +
++                    "Open Intiface Central and press Start Server."
++            )
++        }
++    }
++
++    private fun handleMessage(webSocket: WebSocket, epoch: Int, text: String) {
++        val array = try {
++            JSONArray(text)
++        } catch (e: JSONException) {
++            Log.w(TAG, "Unparseable Buttplug message: $text")
++            return
++        }
++        for (i in 0 until array.length()) {
++            val envelope = array.optJSONObject(i) ?: continue
++            val type = envelope.keys().asSequence().firstOrNull() ?: continue
++            val body = envelope.optJSONObject(type) ?: continue
++            when (type) {
++                "ServerInfo" -> onServerInfo(webSocket, epoch, body)
++                "DeviceList" -> {
++                    val list = body.optJSONArray("Devices") ?: JSONArray()
++                    for (d in 0 until list.length()) {
++                        list.optJSONObject(d)?.let { addDevice(it) }
++                    }
++                }
++                "DeviceAdded" -> addDevice(body)
++                "DeviceRemoved" -> removeDevice(body.optInt("DeviceIndex", -1))
++                "Error" -> {
++                    val msg = body.optString("ErrorMessage", "unknown error")
++                    Log.w(TAG, "Intiface error: $msg")
++                    val inHandshake = synchronized(lock) { !handshakeDone }
++                    if (inHandshake) {
++                        webSocket.cancel()
++                        handleSocketGone(epoch, "Intiface rejected the connection: $msg")
++                    }
++                }
++                else -> Unit // Ok, ScanningFinished, etc.
++            }
++        }
++    }
++
++    private fun onServerInfo(webSocket: WebSocket, epoch: Int, body: JSONObject) {
++        val maxPingMs = body.optLong("MaxPingTime", 0L)
++        synchronized(lock) {
++            handshakeDone = true
++            if (connectionState == ConnectionState.Connecting) {
++                connectionState = ConnectionState.Disconnected // connected to server, no toy chosen yet
++            }
++        }
++        if (maxPingMs > 0) startPing(webSocket, epoch, maxPingMs)
++        postStatus("Connected to Intiface. Scanning for toys ...")
++        webSocket.send(ButtplugV3.requestDeviceList(nextId()))
++        webSocket.send(ButtplugV3.startScanning(nextId()))
++    }
++
++    private fun startPing(webSocket: WebSocket, epoch: Int, maxPingMs: Long) {
++        val interval = (maxPingMs / 2).coerceAtLeast(100L)
++        val runnable = object : Runnable {
++            override fun run() {
++                synchronized(lock) { if (epoch != socketEpoch) return }
++                webSocket.send(ButtplugV3.ping(nextId()))
++                workerHandler.postDelayed(this, interval)
++            }
++        }
++        synchronized(lock) { pingRunnable = runnable }
++        workerHandler.postDelayed(runnable, interval)
++    }
++
++    private fun parseDevice(obj: JSONObject): IntifaceDevice? {
++        val index = obj.optInt("DeviceIndex", -1)
++        if (index < 0) return null
++        val name = obj.optString("DeviceDisplayName").ifEmpty {
++            obj.optString("DeviceName", "Device $index")
++        }
++        val scalarCmd = obj.optJSONObject("DeviceMessages")?.optJSONArray("ScalarCmd") ?: return null
++        val actuators = ArrayList<Actuator>()
++        for (i in 0 until scalarCmd.length()) {
++            val type = scalarCmd.optJSONObject(i)?.optString("ActuatorType").orEmpty()
++            if (type == "Vibrate" || type == "Oscillate") actuators.add(Actuator(i, type))
++        }
++        if (actuators.isEmpty()) return null
++        return IntifaceDevice(index, name, actuators)
++    }
++
++    private fun addDevice(obj: JSONObject) {
++        val device = parseDevice(obj) ?: return
++        synchronized(lock) {
++            devices[device.index] = device
++            if (selected?.index == device.index) selected = device
++        }
++        onDeviceDiscovered?.invoke(device.toInfo())
++    }
++
++    private fun removeDevice(index: Int) {
++        var lostSelected = false
++        synchronized(lock) {
++            devices.remove(index)
++            if (selected?.index == index) {
++                selected = null
++                connectedDeviceName = null
++                connectionState = ConnectionState.Disconnected
++                resetOutputLocked()
++                lostSelected = true
++            }
++        }
++        if (lostSelected) {
++            postStatus("Toy disconnected from Intiface")
++            onConnectionStateChanged?.invoke(ConnectionState.Disconnected)
++        }
++    }
++
++    private fun IntifaceDevice.toInfo() = BleDeviceInfo(
++        name = name,
++        address = index.toString(),
++        rssi = 0,
++        isLovense = false
++    )
++
++    // -----------------------------------------------------------------------
++    // Output
++    // -----------------------------------------------------------------------
++
++    override fun setIntensity(level: Float) = queueOutput(level, level)
++
++    override fun setDualIntensity(motor1: Float, motor2: Float) = queueOutput(motor1, motor2)
++
++    private fun queueOutput(motor1: Float, motor2: Float) {
++        synchronized(lock) {
++            if (connectionState != ConnectionState.Ready || selected == null) return
++            pending1 = motor1.coerceIn(0f, 1f)
++            pending2 = motor2.coerceIn(0f, 1f)
++            hasPending = true
++            if (!flushScheduled) {
++                flushScheduled = true
++                workerHandler.post(flushRunnable)
++            }
++        }
++    }
++
++    private val flushRunnable = Runnable { flush() }
++
++    /** Sends the newest pending level, at most one command per [MIN_SEND_INTERVAL_MS]. */
++    private fun flush() {
++        synchronized(lock) {
++            flushScheduled = false
++            if (!hasPending) return
++            val device = selected
++            val ws = socket
++            if (device == null || ws == null || connectionState != ConnectionState.Ready) {
++                hasPending = false
++                return
++            }
++            val now = SystemClock.elapsedRealtime()
++            val goingToZero = pending1 <= 0f && pending2 <= 0f
++            val wait = if (goingToZero) 0L else MIN_SEND_INTERVAL_MS - (now - lastSendMs)
++            if (wait > 0) {
++                flushScheduled = true
++                workerHandler.postDelayed(flushRunnable, wait)
++                return
++            }
++            val q1 = (pending1 * 100f).roundToInt()
++            val q2 = (pending2 * 100f).roundToInt()
++            hasPending = false
++            if (q1 == lastSent1 && q2 == lastSent2) return
++            lastSent1 = q1
++            lastSent2 = q2
++            lastSendMs = now
++            val scalars = device.actuators.mapIndexed { i, actuator ->
++                ButtplugV3.ScalarValue(
++                    index = actuator.index,
++                    scalar = (if (i == 0) q1 else q2) / 100.0,
++                    actuatorType = actuator.type
++                )
++            }
++            ws.send(ButtplugV3.scalarCmd(nextId(), device.index, scalars))
++        }
++    }
++
++    /** Immediate stop: drops any queued level and sends StopDeviceCmd now. */
++    override fun stopMotors() {
++        synchronized(lock) {
++            hasPending = false
++            pending1 = 0f
++            pending2 = 0f
++            lastSent1 = 0
++            lastSent2 = 0
++            val device = selected
++            val ws = socket
++            if (device != null && ws != null) {
++                ws.send(ButtplugV3.stopDeviceCmd(nextId(), device.index))
++            }
++        }
++    }
++
++    private companion object {
++        const val TAG = "ChloeVibes-Intiface"
++        const val CLIENT_NAME = "Chloe Vibes Android"
++        const val DEFAULT_URL = "ws://127.0.0.1:12345"
++        const val PREFS_NAME = "chloevibes_intiface"
++        const val PREF_URL = "server_url"
++        const val MIN_SEND_INTERVAL_MS = 25L
++    }
++}
+diff --git a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ui/MainScreen.kt b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ui/MainScreen.kt
+index 0e0c0dc..54b137e 100644
+--- a/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ui/MainScreen.kt
++++ b/android/app/src/main/kotlin/com/ashairfoil/chloevibes/ui/MainScreen.kt
+@@ -167,6 +167,9 @@ class MainScreenState {
+     var connectionState by mutableStateOf(ConnectionState.Disconnected)
+     var connectedDeviceName by mutableStateOf<String?>(null)
+     var batteryLevel by mutableIntStateOf(-1)
++    var useIntiface by mutableStateOf(false)
++    var intifaceUrl by mutableStateOf("ws://127.0.0.1:12345")
++    var intifaceStatus by mutableStateOf<String?>(null)
+     var isCapturing by mutableStateOf(false)
+     var audioSource by mutableStateOf(AudioSourceMode.SystemAudio)
+     var hasRecentAudio by mutableStateOf(false)
+@@ -258,6 +261,8 @@ fun MainScreen(
+     onAutoLockClick: () -> Unit = {},
+     onAutoLockRevert: () -> Unit = {},
+     onAutoLockKeep: () -> Unit = {},
++    onDeviceModeChanged: (Boolean) -> Unit = {},
++    onIntifaceUrlChanged: (String) -> Unit = {},
+     onParameterChanged: () -> Unit
+ ) {
+     val scrollState = rememberScrollState()
+@@ -388,7 +393,12 @@ fun MainScreen(
+                 onScanDevices = onScanDevices,
+                 onDisconnectDevice = onDisconnectDevice,
+                 discoveredDevices = discoveredDevices,
+-                onConnectDevice = onConnectDevice
++                onConnectDevice = onConnectDevice,
++                useIntiface = state.useIntiface,
++                intifaceUrl = state.intifaceUrl,
++                intifaceStatus = state.intifaceStatus,
++                onDeviceModeChanged = onDeviceModeChanged,
++                onIntifaceUrlChanged = onIntifaceUrlChanged
+             )
+ 
+             Spacer(modifier = Modifier.height(16.dp))
+@@ -1154,10 +1164,52 @@ private fun ControlsRow(
+     onScanDevices: () -> Unit,
+     onDisconnectDevice: () -> Unit,
+     discoveredDevices: List<BleDeviceInfo>,
+-    onConnectDevice: (String) -> Unit
++    onConnectDevice: (String) -> Unit,
++    useIntiface: Boolean = false,
++    intifaceUrl: String = "",
++    intifaceStatus: String? = null,
++    onDeviceModeChanged: (Boolean) -> Unit = {},
++    onIntifaceUrlChanged: (String) -> Unit = {}
+ ) {
+     var showDeviceDialog by remember { mutableStateOf(false) }
+ 
++    // Output route: direct Lovense Bluetooth, or Intiface (any toy Intiface supports)
++    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++        FilterChip(
++            selected = !useIntiface,
++            onClick = { onDeviceModeChanged(false) },
++            label = { Text("Direct Lovense") }
++        )
++        FilterChip(
++            selected = useIntiface,
++            onClick = { onDeviceModeChanged(true) },
++            label = { Text("Intiface (any toy)") }
++        )
++    }
++    if (useIntiface) {
++        Spacer(modifier = Modifier.height(6.dp))
++        OutlinedTextField(
++            value = intifaceUrl,
++            onValueChange = onIntifaceUrlChanged,
++            label = { Text("Intiface server address") },
++            singleLine = true,
++            enabled = connectionState == ConnectionState.Disconnected,
++            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
++            colors = OutlinedTextFieldDefaults.colors(
++                focusedBorderColor = ChloeColors.Teal,
++                unfocusedBorderColor = ChloeColors.SurfaceVariant,
++                focusedTextColor = ChloeColors.OnSurface,
++                unfocusedTextColor = ChloeColors.OnSurface,
++                cursorColor = ChloeColors.Teal
++            ),
++            modifier = Modifier.fillMaxWidth()
++        )
++        if (intifaceStatus != null) {
++            Text(intifaceStatus, fontSize = 12.sp, color = ChloeColors.OnSurfaceDim)
++        }
++    }
++    Spacer(modifier = Modifier.height(8.dp))
++
+     Row(
+         horizontalArrangement = Arrangement.spacedBy(8.dp),
+         modifier = Modifier.fillMaxWidth()
+@@ -1228,7 +1280,11 @@ private fun ControlsRow(
+             text = {
+                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                     if (discoveredDevices.isEmpty()) {
+-                        Text("Scanning for devices...", color = ChloeColors.OnSurfaceDim)
++                        Text(
++                            if (useIntiface) intifaceStatus ?: "Waiting for Intiface ..."
++                            else "Scanning for devices...",
++                            color = ChloeColors.OnSurfaceDim
++                        )
+                     }
+                     // Stable keys only: sorting by live RSSI reordered rows
+                     // under the user's finger mid-scan (tap lands on the
+@@ -1259,7 +1315,8 @@ private fun ControlsRow(
+                                     fontWeight = if (device.isLovense) FontWeight.SemiBold else FontWeight.Normal
+                                 )
+                                 Text(
+-                                    "${device.name} · ${device.rssi} dBm",
++                                    if (useIntiface) "Intiface device #${device.address}"
++                                    else "${device.name} · ${device.rssi} dBm",
+                                     color = ChloeColors.OnSurfaceDim,
+                                     fontSize = 11.sp
+                                 )
