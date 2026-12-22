@@ -10,11 +10,18 @@ use crate::{
 };
 
 const HOLD_PREVIEW_MS: f32 = 200.0;
-const COLORS: [Color32; 4] = [
-    Color32::from_rgb(62, 225, 207),
-    Color32::from_rgb(181, 142, 255),
-    Color32::from_rgb(255, 191, 97),
-    Color32::from_rgb(249, 126, 164),
+// Gold EICAS cockpit palette: Mint (A), Cyan (D), Restrained Gold (S), Warm Copper-Amber (R).
+const DARK_COLORS: [Color32; 4] = [
+    Color32::from_rgb(68, 230, 178),
+    Color32::from_rgb(78, 216, 232),
+    Color32::from_rgb(218, 177, 86),
+    Color32::from_rgb(232, 146, 94),
+];
+const LIGHT_COLORS: [Color32; 4] = [
+    Color32::from_rgb(8, 114, 82),
+    Color32::from_rgb(0, 106, 128),
+    Color32::from_rgb(132, 92, 6),
+    Color32::from_rgb(166, 70, 20),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,6 +179,7 @@ pub fn show(
         settings,
         envelope,
         editor.drag.map(|d| d.handle).or(hovered),
+        ui.visuals().dark_mode,
     );
     response.on_hover_text("Drag A left/right for attack. Drag D left/right for decay and up/down for sustain.\nDrag S up/down for sustain, R left/right for release. Double-click empty space to fit the view.\nThe sustain width is a preview, not a timed hold. Short attacks below 50 ms use the immediate-punch path.");
     shape != before
@@ -187,15 +195,73 @@ fn paint(
     settings: &Settings,
     envelope: &EnvelopeProcessor,
     active: Option<usize>,
+    dark: bool,
 ) {
+    let colors = if dark { DARK_COLORS } else { LIGHT_COLORS };
+    let bg = if dark {
+        Color32::from_rgb(8, 13, 21)
+    } else {
+        Color32::from_rgb(242, 246, 251)
+    };
+    let header_bg = if dark {
+        Color32::from_rgb(15, 22, 33)
+    } else {
+        Color32::from_rgb(228, 235, 244)
+    };
+    let header_rule = if dark {
+        Color32::from_rgb(38, 52, 72)
+    } else {
+        Color32::from_rgb(184, 198, 214)
+    };
+    let border = if dark {
+        Color32::from_rgb(48, 66, 90)
+    } else {
+        Color32::from_rgb(176, 192, 210)
+    };
+    let h_edge = if dark {
+        Color32::from_rgb(44, 60, 82)
+    } else {
+        Color32::from_rgb(188, 200, 214)
+    };
+    let h_mid = if dark {
+        Color32::from_rgb(28, 39, 55)
+    } else {
+        Color32::from_rgb(212, 222, 234)
+    };
+    let v_line = if dark {
+        Color32::from_rgb(24, 34, 48)
+    } else {
+        Color32::from_rgb(218, 227, 237)
+    };
+    let axis_text = if dark {
+        Color32::from_rgb(134, 152, 174)
+    } else {
+        Color32::from_rgb(66, 82, 102)
+    };
+    let handle_core = if dark {
+        Color32::from_rgb(10, 15, 24)
+    } else {
+        Color32::from_rgb(248, 250, 253)
+    };
+    let pill_bg = if dark {
+        Color32::from_rgba_unmultiplied(10, 15, 24, 215)
+    } else {
+        Color32::from_rgba_unmultiplied(248, 250, 253, 235)
+    };
+
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    painter.rect_filled(rect, 8.0, Color32::from_rgb(10, 15, 23));
-    painter.rect_stroke(
-        rect,
-        8.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(45, 63, 80)),
-        StrokeKind::Inside,
+    painter.rect_filled(rect, 5.0, bg);
+    // Subtle header strip for ADSR numeric readouts
+    let header_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.top() + 31.0));
+    painter.rect_filled(header_rect, 5.0, header_bg);
+    painter.line_segment(
+        [
+            pos2(rect.left() + 1.0, rect.top() + 31.0),
+            pos2(rect.right() - 1.0, rect.top() + 31.0),
+        ],
+        Stroke::new(1.0_f32, header_rule),
     );
+    painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     let values = [
         format!("A  {:.1} ms", shape.attack),
         format!("D  {:.0} ms", shape.decay),
@@ -203,15 +269,14 @@ fn paint(
         format!("R  {:.0} ms", shape.release),
     ];
     for (i, value) in values.iter().enumerate() {
+        let cell_x = plot.left() + i as f32 * plot.width() / 4.0;
+        painter.circle_filled(pos2(cell_x - 6.0, rect.top() + 16.0), 2.5, colors[i]);
         painter.text(
-            pos2(
-                plot.left() + i as f32 * plot.width() / 4.0,
-                rect.top() + 17.0,
-            ),
+            pos2(cell_x + 2.0, rect.top() + 16.0),
             egui::Align2::LEFT_CENTER,
             value,
-            FontId::monospace(12.0),
-            COLORS[i],
+            FontId::monospace(11.5),
+            colors[i],
         );
     }
     let project = |time: f32, level: f32| {
@@ -223,21 +288,22 @@ fn paint(
     for i in 0..=4 {
         let fraction = i as f32 / 4.0;
         let y = plot.bottom() - fraction * plot.height();
+        let h_color = if i == 0 || i == 4 { h_edge } else { h_mid };
         painter.line_segment(
             [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(0.5_f32, Color32::from_rgb(38, 48, 61)),
+            Stroke::new(0.75_f32, h_color),
         );
         let x = plot.left() + fraction * plot.width();
         painter.line_segment(
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
-            Stroke::new(0.5_f32, Color32::from_rgb(30, 40, 52)),
+            Stroke::new(0.5_f32, v_line),
         );
         painter.text(
-            pos2(x, plot.bottom() + 17.0),
+            pos2(x, plot.bottom() + 16.0),
             egui::Align2::CENTER_CENTER,
             format!("{:.0} ms", span * fraction),
-            FontId::monospace(9.0),
-            Color32::from_rgb(111, 130, 150),
+            FontId::monospace(9.5),
+            axis_text,
         );
     }
     // Fixed per-segment resolution keeps the editor cheap even for long times.
@@ -267,50 +333,67 @@ fn paint(
                     pair[1],
                     pos2(pair[1].x, plot.bottom()),
                 ],
-                Color32::from_rgba_unmultiplied(COLORS[i].r(), COLORS[i].g(), COLORS[i].b(), 14),
+                Color32::from_rgba_unmultiplied(colors[i].r(), colors[i].g(), colors[i].b(), 20),
                 Stroke::NONE,
             ));
         }
-        painter.add(Shape::line(points, Stroke::new(2.0_f32, COLORS[i])));
+        painter.add(Shape::line(points, Stroke::new(2.2_f32, colors[i])));
     }
     for (i, point) in handles(shape, plot, span).iter().enumerate() {
         if active == Some(i) {
             painter.circle_filled(
                 *point,
-                13.0,
-                Color32::from_rgba_unmultiplied(COLORS[i].r(), COLORS[i].g(), COLORS[i].b(), 32),
+                14.0,
+                Color32::from_rgba_unmultiplied(colors[i].r(), colors[i].g(), colors[i].b(), 38),
             );
         }
-        painter.circle_filled(*point, 6.5, Color32::from_rgb(12, 18, 27));
-        painter.circle_stroke(*point, 6.5, Stroke::new(2.0_f32, COLORS[i]));
-        painter.circle_filled(*point, 2.0, COLORS[i]);
-        // Put captions inside the graph, away from the time axis.
+        painter.circle_filled(*point, 6.5, handle_core);
+        painter.circle_stroke(*point, 6.5, Stroke::new(2.0_f32, colors[i]));
+        painter.circle_filled(*point, 2.2, colors[i]);
+        // Place A/D/S/R badges cleanly inside the plot with contrasting pill
+        // backing so labels stay legible over steep curves in dark or light mode.
         let label_y = if point.y < plot.center().y {
-            point.y + 17.0
+            point.y + 18.0
         } else {
-            point.y - 17.0
+            point.y - 18.0
         };
+        let label_x = if i == 0 && point.x < plot.left() + 26.0 {
+            point.x + 14.0
+        } else {
+            point.x
+        };
+        let pill = Rect::from_center_size(pos2(label_x, label_y), vec2(16.0, 14.0));
+        painter.rect_filled(pill, 3.0, pill_bg);
+        painter.rect_stroke(
+            pill,
+            3.0,
+            Stroke::new(
+                0.75_f32,
+                Color32::from_rgba_unmultiplied(colors[i].r(), colors[i].g(), colors[i].b(), 140),
+            ),
+            StrokeKind::Inside,
+        );
         painter.text(
-            pos2(point.x, label_y),
+            pos2(label_x, label_y),
             egui::Align2::CENTER_CENTER,
             ["A", "D", "S", "R"][i],
-            FontId::monospace(10.0),
-            COLORS[i],
+            FontId::monospace(9.5),
+            colors[i],
         );
     }
     if envelope.state != EnvelopeState::Idle {
         let (time, color) = match envelope.state {
-            EnvelopeState::Attack => (shape.attack * envelope.value, COLORS[0]),
+            EnvelopeState::Attack => (shape.attack * envelope.value, colors[0]),
             EnvelopeState::Decay => (
                 shape.attack
                     + shape.decay
                         * (1.0
                             - (envelope.value - shape.sustain) / (1.0 - shape.sustain).max(0.01)),
-                COLORS[1],
+                colors[1],
             ),
             EnvelopeState::Sustain => (
                 shape.attack + shape.decay + HOLD_PREVIEW_MS * 0.5,
-                COLORS[2],
+                colors[2],
             ),
             EnvelopeState::Release => (
                 shape.attack
@@ -318,11 +401,16 @@ fn paint(
                     + HOLD_PREVIEW_MS
                     + shape.release
                         * (1.0 - envelope.value / shape.sustain.max(0.01)).clamp(0.0, 1.0),
-                COLORS[3],
+                colors[3],
             ),
             EnvelopeState::Idle => unreachable!(),
         };
         let point = project(time.clamp(0.0, span), envelope.value.clamp(0.0, 1.0));
+        painter.circle_filled(
+            point,
+            8.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60),
+        );
         painter.circle_filled(point, 4.0, color);
     }
 }

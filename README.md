@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/coldbricks/Chloe-Vibes/releases/latest">What's new in v1.7.0</a>
+  <a href="https://github.com/coldbricks/Chloe-Vibes/releases/latest">What's new in v1.8.0</a>
   &nbsp; · &nbsp;
   <a href="docs/TECHNICAL_REFERENCE.md">Guide &amp; technical reference</a>
   &nbsp; · &nbsp;
@@ -26,7 +26,7 @@
 
 ChloeVibes treats haptics like a musical instrument. A kick can have a distinct attack and a fading tail. A sustained passage can carry texture. Silence can leave space for the next phrase.
 
-Start with one of **33 presets**, or press **FIND BOOM** on Windows to fit a response to the track. Grab the envelope and shape the pulse directly: a sharper attack, a longer tail, a different feel. Open the full controls whenever you want more detail.
+Start with one of **33 presets**, or press **FIND BOOM** to fit a response to the bass. Grab the envelope and shape the pulse directly: a sharper attack, a longer tail, a different feel. Open the full controls whenever you want more detail.
 
 <p align="center">
   <img src="assets/windows-envelope.png" alt="ChloeVibes for Windows: a large, color-coded envelope editor with draggable attack, decay, sustain and release handles." width="100%">
@@ -34,7 +34,7 @@ Start with one of **33 presets**, or press **FIND BOOM** on Windows to fit a res
 
 | **Find the feeling** | **Shape the response** | **Stay with the music** |
 | :--- | :--- | :--- |
-| Bass Drum, Deep 90, Club 125, and a wider preset collection. Windows FIND BOOM tunes frequency focus and pulse shape. | A large **draggable ADSR editor** on both platforms, plus envelope curves, frequency selection, gate, and output controls. | Predictive beat timing, dynamic response, optional long-cycle modulation, and explicit rests. Added output delay defaults to **zero**. |
+| Bass Drum, Deep 90, Club 125, and a wider preset collection. FIND BOOM fits the threshold and the pulse shape to the bass. | A large **draggable ADSR editor** on both platforms, plus envelope curves, frequency selection, gate, and output controls. | Predictive beat timing, dynamic response, optional long-cycle modulation, and explicit rests. Added output delay defaults to **zero**. |
 
 ### Two native apps. One musical idea.
 
@@ -47,7 +47,7 @@ Start with one of **33 presets**, or press **FIND BOOM** on Windows to fit a res
 | **Start simply** | Presets + FIND BOOM | Presets + FIND BOOM + Simple controls |
 | **Shape a pulse** | Drag the envelope; expand full tuning | Touch and drag the envelope; switch to Full controls |
 
-**New in 1.7.0:** **FIND BOOM on Android** brings automated bass-drum sweet-spot tuning to mobile with live parameter gliding; **musical rhythm intelligence** features perceptual octave interval folding and beat-grid phase alignment to lock syncopated grooves with low-latency predictive prefire; **frequency-targeted transient flux** rejects high-frequency interference in low-pass modes; and resilient **Meta Quest / Android audio recovery**. [Release details](https://github.com/coldbricks/Chloe-Vibes/releases/tag/v1.7.0).
+**New in 1.8.0:** **FIND BOOM** tunes to the *sound* of the bass, not the tempo: it sets the threshold so only the bass hits get over, and fits attack, decay, sustain and release to how they slam and ring. **Input volume** is now pure sensitivity and never changes how hard a hit lands. A **live wave** moves behind the threshold, on both apps. **Windows** gets a new cockpit interface with a light theme, and **Quest headsets** hear their own system audio. [Release details](https://github.com/coldbricks/Chloe-Vibes/releases/tag/v1.8.0).
 
 <details>
 <summary>See the Android touch editor</summary>
