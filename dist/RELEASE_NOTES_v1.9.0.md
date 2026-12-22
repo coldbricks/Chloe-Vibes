@@ -13,7 +13,7 @@ Bluetooth headphones play your music a moment late, so the toy used to get there
 
 ## Intensity, next to FIND BOOM (Windows and Android)
 
-- Sets how hard the hits land after FIND BOOM has tuned them. It starts at 80% and then remembers yours.
+- Sets how hard the hits land. FIND BOOM lands at 80% the first time and at your own setting after that. Before you press it, the slider shows how hard the current preset hits.
 - At 100% the hits run at full output for as long as the boom lasts. Your Ceiling still has the last word.
 
 ## Good to know
