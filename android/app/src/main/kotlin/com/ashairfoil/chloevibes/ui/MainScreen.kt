@@ -1549,9 +1549,9 @@ fun FindBoomCard(
             } else {
                 Text(
                     text = when (state) {
-                        is AutoLockState.Listening -> "Analyzing rhythm & energy punch over 8s window…"
-                        is AutoLockState.NoLock -> "Could not detect steady kick drum. Try with punchier material."
-                        else -> "Play a track with a kick drum, tap FIND BOOM to auto-tune band, gate & decay."
+                        is AutoLockState.Listening -> "Listening to the bass your filter lets through…"
+                        is AutoLockState.NoLock -> "No bass hit stands out here. Try again when the bass comes in, or move the LPF / HPF."
+                        else -> "Play a track with bass and tap FIND BOOM: it sets THRESHOLD and A D S R to the boom."
                     },
                     color = ChloeColors.OnSurfaceDim,
                     fontSize = 11.sp

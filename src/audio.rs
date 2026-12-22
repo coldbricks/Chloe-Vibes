@@ -712,7 +712,7 @@ impl EnvelopeProcessor {
     /// Residual audio often keeps the gate open between kicks; organ-style
     /// Sustain would glue the motor on forever. ~0.15 is above flagship boom
     /// floors (0.06–0.08) and well below pad/ride sustain (0.5–0.9).
-    const PLUCK_SUSTAIN: f32 = 0.15;
+    pub(crate) const PLUCK_SUSTAIN: f32 = 0.15;
 
     /// After Decay completes: either hold Sustain (organ/pad) or fall through
     /// Release to true rest (pluck/boom).

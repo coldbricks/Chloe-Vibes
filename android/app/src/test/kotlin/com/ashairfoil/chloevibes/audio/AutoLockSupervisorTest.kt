@@ -6,6 +6,9 @@ package com.ashairfoil.chloevibes.audio
 
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.sin
 
 class AutoLockSupervisorTest {
 
@@ -18,135 +21,146 @@ class AutoLockSupervisorTest {
         var t = 1000f
         val dt = 25f
 
-        // Feed 16 seconds of silence (exceeds 15s budget)
-        while (t <= 18000f) {
+        // Longer than it listens
+        while (t <= 33000f) {
             supervisor.pushFrame(
                 currentTimeMs = t,
                 spectral = SpectralData(),
-                preVolumeEnergy = 0.0001f,
-                isOnset = false
+                preVolumeEnergy = 0.0001f
             )
-            params = supervisor.update(t, 0f, params)
+            params = supervisor.update(t, params)
             t += dt
         }
 
-        assertTrue(supervisor.state is AutoLockState.NoLock, "Silence must result in NoLock")
+        assertEquals(AutoLockState.NoLock("not enough audio"), supervisor.state)
+        assertEquals(ProcessingParams(), params)
+    }
+
+    /** The same table is tested in the Rust engine. */
+    @Test
+    fun `the curve is the ring of the sound and never the beat`() {
+        for ((song, expected) in listOf(
+            (400f to 120f) to listOf(0.445f, 20f, 80f, 0f, 60f, 0.5f),
+            (480f to 160f) to listOf(0.445f, 20f, 115.2f, 0f, 60f, 0.5f),
+            (900f to 160f) to listOf(0.445f, 20f, 115.2f, 0f, 60f, 0.5f),
+            (500f to 240f) to listOf(0.445f, 20f, 165.888f, 0f, 109.35f, 0.5f),
+            (700f to 400f) to listOf(0.495f, 20f, 286.654f, 0f, 199.29f, 0.5f)
+        )) {
+            val (every, ring) = song
+            val b = find(8f) { bass(it, every, ring) }!!
+            val got = listOf(b.line, b.attackMs, b.decayMs, b.sustain, b.releaseMs, b.decayCurve)
+            got.zip(expected).forEach { (g, e) -> assertEquals(e, g, 0.01f + e * 0.001f, "$every/$ring: $got") }
+        }
     }
 
     @Test
-    fun `locks on rhythmic bass material and fits decay to tempo`() {
-        val supervisor = AutoLockSupervisor()
-        val initialParams = ProcessingParams(
-            decayMs = 120f,
-            frequencyMode = FrequencyMode.Full,
-            sustainLevel = 0.5f
-        )
-        supervisor.startListening(1000f)
-
-        var params = initialParams
-        var t = 1000f
-        val dt = 20f // 50 Hz frame rate
-        val beatInterval = 500f // 120 BPM
-
-        // Feed 6 seconds of steady 120 BPM kicks in Sub/Bass band
-        while (t <= 7500f) {
-            val isBeat = (t % beatInterval) < dt
-            val energies = FloatArray(8)
-            val preVol: Float
-
-            if (isBeat) {
-                // Sub & Bass bands punch
-                energies[0] = 0.85f
-                energies[1] = 0.65f
-                preVol = 0.8f
-            } else {
-                // Trough floor
-                energies[0] = 0.02f
-                energies[1] = 0.01f
-                preVol = 0.03f
-            }
-
-            val spectral = SpectralData(
-                bandEnergies = energies,
-                spectralCentroid = 80f,
-                spectralFlux = if (isBeat) 8f else 0.02f
-            )
-
-            supervisor.pushFrame(
-                currentTimeMs = t,
-                spectral = spectral,
-                preVolumeEnergy = preVol,
-                isOnset = isBeat
-            )
-
-            params = supervisor.update(t, 0.85f, params)
-            t += dt
-        }
-
-        assertTrue(supervisor.isLocked(), "Expected supervisor to lock on rhythmic bass, state is ${supervisor.state}")
-        val lockedState = supervisor.state as AutoLockState.Locked
-        assertTrue(lockedState.scorePercent >= 45, "Expected lock score >= 45%, got ${lockedState.scorePercent}%")
-
-        // Bass/sub band should be chosen
-        assertEquals(FrequencyMode.LowPass, params.frequencyMode)
-
-        // Decay should fit ~78% of 500ms beat (~390ms)
-        val expectedDecay = 0.78f * 500f
-        assertEquals(expectedDecay, params.decayMs, 25f)
-
-        // Low sustain target (near zero floor)
-        assertTrue(params.sustainLevel <= 0.15f, "Expected low sustain floor, got ${params.sustainLevel}")
-
-        // Test Revert:
-        val reverted = supervisor.revert(params)
-        assertEquals(initialParams.decayMs, reverted.decayMs)
-        assertEquals(initialParams.frequencyMode, reverted.frequencyMode)
-        assertEquals(initialParams.sustainLevel, reverted.sustainLevel)
-        assertEquals(AutoLockState.Idle, supervisor.state)
+    fun `a weaker hit between the kicks stays under the line`() {
+        val line = find(8f) { max(bass(it, 480f, 200f), 0.6f * bass(it + 240f, 480f, 200f)) }!!.line
+        assertTrue(line > 0.48f && line < 0.80f, "line $line")
     }
 
     @Test
-    fun `keep dissolves lock and preserves locked parameters`() {
-        val supervisor = AutoLockSupervisor()
-        val initialParams = ProcessingParams(decayMs = 120f)
-        supervisor.startListening(1000f)
+    fun `a held note throbs and a swell opens softly`() {
+        val held = find(8f) { if (it % 1000f < 400f) 0.8f else 0.05f }!!
+        val after350 = (1f - 350f / held.decayMs).coerceAtLeast(0f).pow(held.decayCurve)
+        assertTrue(held.sustain + (1f - held.sustain) * after350 > 0.6f)
+        assertTrue(held.sustain <= 0.5f, "half at most, however long the note")
+        assertEquals(20f, held.attackMs)
+        val swell = find(8f) {
+            if (it % 1000f < 450f) 0.45f + 0.35f * ((it % 1000f) / 400f).coerceAtMost(1f) else 0.05f
+        }!!
+        assertTrue(swell.attackMs >= 120f, "attack ${swell.attackMs}")
+    }
 
-        var params = initialParams
-        var t = 1000f
-        val dt = 20f
-
-        while (t <= 7500f) {
-            val isBeat = (t % 500f) < dt
-            val energies = FloatArray(8)
-            val preVol: Float
-
-            if (isBeat) {
-                energies[1] = 0.80f
-                preVol = 0.75f
-            } else {
-                energies[1] = 0.01f
-                preVol = 0.02f
-            }
-
-            supervisor.pushFrame(
-                currentTimeMs = t,
-                spectral = SpectralData(bandEnergies = energies),
-                preVolumeEnergy = preVol,
-                isOnset = isBeat
-            )
-            params = supervisor.update(t, 0.85f, params)
-            t += dt
+    @Test
+    fun `a filter the user set stays, and without one the bass filter comes`() {
+        for ((mode, hz) in listOf(
+            FrequencyMode.LowPass to 90f, FrequencyMode.HighPass to 2000f, FrequencyMode.BandPass to 400f
+        )) {
+            val (supervisor, params) = lockFrom(ProcessingParams(frequencyMode = mode, targetFrequency = hz))
+            assertTrue(supervisor.isLocked(), "$mode: ${supervisor.state}")
+            assertEquals(mode to hz, params.frequencyMode to params.targetFrequency)
         }
+        // Full: hats and voices would open the gate, so only the bass bands are listened to.
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        var params = ProcessingParams(frequencyMode = FrequencyMode.Full)
+        var t = 1000f
+        while (t <= 12000f) {
+            val low = 0.3f * bass(t, 500f, 240f)
+            val bands = FloatArray(8) { if (it < 2) low else 0.12f }
+            supervisor.pushFrame(t, SpectralData(bandEnergies = bands), 0.9f)
+            params = supervisor.update(t, params)
+            t += 20f
+        }
+        assertTrue(supervisor.isLocked(), "state is ${supervisor.state}")
+        assertEquals(FrequencyMode.LowPass to 120f, params.frequencyMode to params.targetFrequency)
+    }
 
-        assertTrue(supervisor.isLocked())
-        val tunedDecay = params.decayMs
-
-        supervisor.keep()
-        assertEquals(AutoLockState.Idle, supervisor.state)
+    @Test
+    fun `without clear hits nothing is changed and it says so`() {
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        val before = ProcessingParams()
+        assertEquals(before, feed(supervisor, before, 1000f, 32000f) { 0.6f + 0.02f * sin(it * 0.01f) })
+        assertEquals(AutoLockState.NoLock("no clear bass hits"), supervisor.state)
         assertNull(supervisor.snapshot)
+    }
 
-        // Parameters remain at tuned decay
-        assertEquals(tunedDecay, params.decayMs)
+    @Test
+    fun `pressed in the intro it locks when the bass comes in`() {
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        // Hats leaking under the filter are no bass, however regular.
+        val intro = feed(supervisor, ProcessingParams(), 1000f, 15000f) { 0.3f * bass(it, 480f, 60f) }
+        assertTrue(supervisor.isListening())
+        assertEquals(ProcessingParams(), intro)
+        feed(supervisor, intro, 15020f, 27000f) { bass(it, 480f, 200f) }
+        assertTrue(supervisor.isLocked(), "state is ${supervisor.state}")
+    }
+
+    @Test
+    fun `moving the filter while it listens starts the listen over`() {
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        val kick = { t: Float -> bass(t, 500f, 240f) }
+        var params = feed(supervisor, ProcessingParams(), 1000f, 4000f, kick).copy(targetFrequency = 80f)
+        params = feed(supervisor, params, 4020f, 7900f, kick)
+        assertTrue(supervisor.isListening(), "not yet four seconds behind the new filter")
+        params = feed(supervisor, params, 7920f, 10000f, kick)
+        assertTrue(supervisor.isLocked())
+        assertEquals(80f, params.targetFrequency)
+    }
+
+    @Test
+    fun `what is written undoes what the envelope adds`() {
+        // It releases 1.4x longer on a dark sound and sustains 0.75x on a bright one.
+        val boom = Boom(0.5f, 0.2f, 20f, 200f, 0.3f, 140f, 0.7f)
+        val supervisor = AutoLockSupervisor()
+        val dark = supervisor.mapBoom(boom, FrequencyMode.LowPass, 120f, 100f)
+        val bright = supervisor.mapBoom(boom, FrequencyMode.LowPass, 120f, 4100f)
+        assertEquals(140f, dark.releaseMs * 1.4f, 0.01f)
+        assertEquals(140f, bright.releaseMs, 0.01f)
+        assertEquals(0.3f, dark.sustainLevel, 1e-6f)
+        assertEquals(0.3f, bright.sustainLevel * 0.75f, 1e-6f)
+        assertEquals(200f to 0.7f, dark.decayMs to dark.decayCurve)
+    }
+
+    @Test
+    fun `revert returns every setting and keep holds the tuned ones`() {
+        val start = ProcessingParams(decayMs = 120f, sustainLevel = 0.5f, autoGateAmount = 0.4f, climaxEnabled = true)
+        val (supervisor, params) = lockFrom(start)
+        assertTrue(supervisor.isLocked())
+        assertNotEquals(start.decayMs, params.decayMs)
+        assertFalse(params.climaxEnabled)
+        assertEquals(start, supervisor.revert(params))
+        assertEquals(AutoLockState.Idle, supervisor.state)
+
+        val (kept, tuned) = lockFrom(start)
+        kept.keep()
+        assertEquals(AutoLockState.Idle, kept.state)
+        assertNull(kept.snapshot)
+        assertEquals(tuned, kept.update(9000f, tuned))
     }
 
     @Test
@@ -157,7 +171,7 @@ class AutoLockSupervisorTest {
             val (supervisor, params) = lockFrom(ProcessingParams().copy(mainVolume = moved))
             assertEquals(own, params, "a lock with the slider at $moved")
             // Trimming the sensitivity on top of a lock keeps the lock and the way back.
-            val trimmed = supervisor.update(7540f, 0.85f, params.copy(mainVolume = 2.4f))
+            val trimmed = supervisor.update(7540f, params.copy(mainVolume = 2.4f))
             assertTrue(supervisor.isLocked())
             assertEquals(2.4f, trimmed.mainVolume)
             assertEquals(moved, supervisor.revert(trimmed).mainVolume)
@@ -182,63 +196,45 @@ class AutoLockSupervisorTest {
         assertEquals(3.3f, params.mainVolume)
     }
 
+    @Test
+    fun `manual knob tweak dissolves lock safely`() {
+        val (supervisor, tuned) = lockFrom(ProcessingParams())
+        assertTrue(supervisor.isLocked())
+        val params = supervisor.update(7540f, tuned.copy(attackMs = 85f))
+        assertEquals(AutoLockState.Idle, supervisor.state, "Manual edit must dissolve lock")
+        assertNull(supervisor.snapshot)
+        assertEquals(85f, params.attackMs)
+    }
+
+    /** A bass hit every [everyMs]: there at once, gone after [ringMs], over a quiet floor. */
+    private fun bass(tMs: Float, everyMs: Float, ringMs: Float): Float =
+        0.05f + 0.75f * (1f - (tMs % everyMs) / ringMs).coerceAtLeast(0f)
+
+    private fun find(seconds: Float, level: (Float) -> Float): Boom? {
+        val times = FloatArray((seconds * 50f).toInt()) { it * 20f }
+        return BoomFinder.find(times, FloatArray(times.size) { level(times[it]) })
+    }
+
     /** 6.5 s of 120 BPM kicks from [start]; the supervisor and the params it left. */
     private fun lockFrom(start: ProcessingParams): Pair<AutoLockSupervisor, ProcessingParams> {
         val supervisor = AutoLockSupervisor()
         supervisor.startListening(1000f)
+        return supervisor to feed(supervisor, start, 1000f, 7500f) { bass(it, 500f, 240f) }
+    }
+
+    private fun feed(
+        supervisor: AutoLockSupervisor, start: ProcessingParams, fromMs: Float, toMs: Float, level: (Float) -> Float
+    ): ProcessingParams {
         var params = start
-        var t = 1000f
-        while (t <= 7500f) { params = kick(supervisor, t, params); t += 20f }
-        return supervisor to params
+        var t = fromMs
+        while (t <= toMs) { params = kick(supervisor, t, params, level(t)); t += 20f }
+        return params
     }
 
-    private fun kick(supervisor: AutoLockSupervisor, t: Float, params: ProcessingParams): ProcessingParams {
-        val isBeat = (t % 500f) < 20f
-        val energies = FloatArray(8).also { it[1] = if (isBeat) 0.80f else 0.01f }
-        supervisor.pushFrame(t, SpectralData(bandEnergies = energies), if (isBeat) 0.75f else 0.02f, isBeat)
-        return supervisor.update(t, 0.85f, params)
-    }
-
-    @Test
-    fun `manual knob tweak dissolves lock safely`() {
-        val supervisor = AutoLockSupervisor()
-        supervisor.startListening(1000f)
-
-        var params = ProcessingParams()
-        var t = 1000f
-        val dt = 20f
-
-        while (t <= 7500f) {
-            val isBeat = (t % 500f) < dt
-            val energies = FloatArray(8)
-            val preVol: Float
-
-            if (isBeat) {
-                energies[1] = 0.80f
-                preVol = 0.75f
-            } else {
-                energies[1] = 0.01f
-                preVol = 0.02f
-            }
-
-            supervisor.pushFrame(
-                currentTimeMs = t,
-                spectral = SpectralData(bandEnergies = energies),
-                preVolumeEnergy = preVol,
-                isOnset = isBeat
-            )
-            params = supervisor.update(t, 0.85f, params)
-            t += dt
-        }
-
-        assertTrue(supervisor.isLocked())
-
-        // User manually tweaks attackMs
-        params = params.copy(attackMs = 85f)
-        params = supervisor.update(t + 20f, 0.85f, params)
-
-        assertEquals(AutoLockState.Idle, supervisor.state, "Manual edit must dissolve lock")
-        assertNull(supervisor.snapshot)
-        assertEquals(85f, params.attackMs)
+    private fun kick(
+        supervisor: AutoLockSupervisor, t: Float, params: ProcessingParams, level: Float = bass(t, 500f, 240f)
+    ): ProcessingParams {
+        supervisor.pushFrame(t, SpectralData(bandEnergies = FloatArray(8) { level }), level)
+        return supervisor.update(t, params)
     }
 }

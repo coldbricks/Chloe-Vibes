@@ -1,42 +1,52 @@
 # FIND BOOM — Automatic response fitting
 
-Design reference for ChloeVibes **1.6.1**. The desktop implementation is
-[`src/auto_lock.rs`](../src/auto_lock.rs); its internal name is AUTO-LOCK.
-See the [technical reference](TECHNICAL_REFERENCE.md) for the shared signal
-engine and output controls.
+Design reference for ChloeVibes, both clients:
+[`src/auto_lock.rs`](../src/auto_lock.rs) on Windows and
+[`AutoLockSupervisor.kt`](../android/app/src/main/kotlin/com/ashairfoil/chloevibes/audio/AutoLockSupervisor.kt)
+on Android. The internal name is AUTO-LOCK. See the
+[technical reference](TECHNICAL_REFERENCE.md) for the shared signal engine and
+output controls.
 
-One button fits the signal chain to the playing material: a rhythmic drive
-band, trigger shape, and an envelope whose decay fits the detected tempo.
+One button tunes the envelope to the bass that is playing.
 
 ## Core principle
 
-Auto-Lock targets contrast between hits and troughs. It selects a drive band
-and fits an envelope to the observed onset interval. The score describes
-audio features and timing confidence, not measured pleasure or physical force.
+**SOUND, not TEMPO.** FIND BOOM measures what the user's own LPF / HPF / BPF lets
+through: where the hits stand out, how fast they slam, how long they ring. It has
+no use for the beat or the BPM and never writes a tempo setting. The same boom in a
+slower song gets the same envelope. With the filter on Full it brings Bass Drum's
+own LPF (120 Hz), so hats and voices are trimmed out.
 
-## Target waveform
+## The line
 
-The fitted response follows a bass-drum shape: an immediate command peak,
-a curved decay spanning about 78% of the perceptually folded beat interval,
-and a low sustain level around 0.08. The decay curve is about 1.8, with
-timing margin before the next expected hit. Onsets arriving during Decay
-are absorbed, which can prevent detected subdivisions from retriggering
-the envelope. Actual timing depends on capture, detected rhythm, envelope
-state, and hardware response.
+The gate's own level of the last 4 to 8 seconds is run past every threshold from
+10 % to 96 %, with the gate's own hysteresis. A line is usable when it opens at
+least five times, at most five times a second, with rests of 120 ms or more, and is
+open no more than half the time. The threshold becomes the middle of the widest
+range in which moving the line changes nothing: there it opens once on every bass
+hit and stays shut on everything weaker. Two such ranges are ranked by
+`width * closed_share^2`, so a bass drum beats the drone under it.
 
-Band selection combines the median per-hit energy jump, hit reliability,
-and a bounded contrast factor `hit / (hit + 3 * floor + epsilon)`. The floor
-is mean positive energy change between onset-aligned windows. This gives
-absolute hit size more weight than a tiny transient with an almost zero floor.
+If there is no such range, or the hits peak below 30 %, nothing is written and the
+button says NO LOCK.
+
+## The curve
+
+The level after each opening is laid over the others; the median is the hit. From
+its peak down to the first quiet moment it is compared with the envelope's own
+curves, and D, S, R and the bend of the decay become the ones that lie closest (least
+squares). Of two that fit alike the shorter one that comes to rest wins. S stays at
+50 % or below, so a held note still throbs. A stays at the instant peak (20 ms)
+unless the sound itself takes 120 ms or more to swell.
 
 ## Architecture
 
-The App owns the supervisor and calls it inside `update()`. It reads
-published band energies, centroid, onset events, tempo confidence, and
-pre-volume energy, then updates a selected set of existing `Settings`
-fields through a 1.5-second glide. The supervisor is desktop-only and does
-not add a stage to the shared Rust/Kotlin DSP chain. The synthetic parity
-tests cover the engine, not this parameter-fitting controller.
+The supervisor reads the gate's level (before INPUT VOLUME), the band energies
+and the centroid of each fresh frame, then moves a selected set of existing
+settings through a 1.5-second glide. It does not add a stage to the shared
+Rust/Kotlin DSP chain. Both clients test the same table of hits against the same
+fitted numbers. Their gate levels are scaled differently (Android follows the
+rolling peak), so each fits its line on its own scale.
 
 ## Parameter limits and rollback
 
@@ -51,18 +61,17 @@ strength. The gate threshold is fitted at the preset's own volume, so a fit
 returns the slider there. A slider at 0 stays at 0, so a fit never wakes a
 silenced toy. Revert restores the earlier position.
 
-`binary_level` is derived from crest factor plus a kick-band boost and
-clamped to 0.70–0.88. It is not fitted to measured motor strength. Output
-mapping and per-device limits apply after the fitted envelope.
+The trigger is always the boom one (Hybrid, `binary_level` 0.88, blend 0.70, slew
+30 ms). Output mapping and per-device limits apply after the fitted envelope.
 
 ## State machine
 
 ```
-IDLE --press--> LISTENING (>=4s valid audio within a 15s budget;
+IDLE --press--> LISTENING (>=4s valid audio within a 30s budget;
                             RMS fallback frames do not count as valid audio)
-      --enough signal--> COMMIT (enums immediately, floats glide 1.5s)
+      --clear hits-----> COMMIT (enums immediately, floats glide 1.5s)
                           -> LOCKED (score shown on the button)
-      --not lockable---> NO_LOCK (honest message, nothing written)
+      --none in 30 s---> NO_LOCK (honest message, nothing written)
 LOCKED --revert--> restore pre-lock snapshot (one press)
 LOCKED --keep----> dissolve lock into normal settings (explicit consent)
 LOCKED --manual fitted-parameter change or preset click--> lock cancels itself
@@ -83,18 +92,12 @@ still count, while repeated UI reads do not. Valid listening time counts
 adjacent valid frames at most 100 ms apart and excludes time before the
 current listen. Missing callbacks cannot count as a long stretch of music.
 
-| Feature | How | Drives |
-|---|---|---|
-| Per-band punch | Median onset-aligned positive energy jump × reliability × bounded contrast | `frequency_mode` + `target_frequency`; a >=1.3× lead selects the winning band, otherwise crest/low-band evidence can select bass, else Full |
-| Median / IQR inter-onset interval | Onset timestamp diffs | `decay_ms`, `release_ms`, `output_slew_ms`; decay fits within the folded interval to leave a retrigger window |
-| Crest factor (PRE-volume energy) | p95/p50 of gate-side energy | `trigger_mode`, `hybrid_blend`, `dynamic_curve`, `binary_level` |
-| Silence ratio | Fraction of near-zero frames | lock-score penalty |
-| Hit/trough energy | Median pre-volume energy in and between onset-aligned windows | `gate_threshold` and gate smoothing |
-| Median spectral centroid | Engine-exact linear norm `(centroid-100)/4000` | pre-compensates the engine's frequency shaping of sustain/release |
+Hits with 10 points of room or more commit after 4 seconds; narrower ones wait for
+the full 8. Moving the filter while it listens starts the listen over. Thirty seconds
+are long enough to press the button in an intro and have it lock when the bass comes in.
 
-Lock score combines tempo confidence, salience margin, silence ratio, and
-crest factor. Shown as "BOOM NN%"; it is an estimator score rather than a
-percentage of correct beats. Below threshold → NO_LOCK.
+"BOOM NN%" is how clearly the hits stand out: 50 % plus the room around the line, full
+at 20 points. It is not a percentage of correct beats.
 
 ## Implementation requirements
 
@@ -112,7 +115,7 @@ percentage of correct beats. Below threshold → NO_LOCK.
 
 ## Current scope
 
-FIND BOOM is a desktop-only, one-shot tuner. It does not automatically
-re-lock when a song changes, calibrate timing delay, fit Climax parameters,
+FIND BOOM is a one-shot tuner. It does not automatically re-lock when a song
+changes (press it again), pull a bass drum out of a drone that never lets go, calibrate timing delay, fit Climax parameters,
 save custom presets, or learn preferences. Those capabilities are possible
 extensions, not features of this implementation.

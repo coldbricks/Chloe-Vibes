@@ -117,13 +117,13 @@ The desktop client provides two processing algorithms, selectable at runtime. Th
 
 Changing algorithms resets the gate, beat detector, envelope, modulation state, output levels, and delay history. The advanced **Output delay** control adds 0–500 ms using timestamped history. It is a delay-only control; onset prediction is separate. Rests travel with the delayed phrase, while capture loss stops output and clears pending history.
 
-### 2.8 FIND BOOM / AUTO-LOCK (Desktop)
+### 2.8 FIND BOOM / AUTO-LOCK
 
-One-press automatic parameter fitting (UI label **FIND BOOM**). On activation the client listens to 4 to 15 seconds of the playing material and derives: the punchiest frequency band (largest per-hit energy jump over the quietest between-hit floor, times hit consistency), the beat interval (median and IQR of merged inter-onset intervals with perceptual octave folding into 70 to 180 BPM), the material's crest factor, and the median spectral centroid. The gate threshold is calibrated in the newly selected frequency domain, so switching the drive band does not reuse a threshold from a different energy scale. It then writes a fitted parameter set — drive band, gate, trigger mode and curve, and an envelope whose decay fits inside the beat interval — through a 1.5 s glide, and reports a lock-quality score on the button. Unlockable material (ambient, speech) is reported honestly as NO LOCK and nothing is written.
+One-press tuning of the envelope to the bass (UI label **FIND BOOM**). It listens for 4 to 30 seconds to what the user's own frequency filter lets through (with no filter it brings a 120 Hz low pass), sets the threshold where the gate opens once per bass hit, and fits A, D, S, R and the decay curve to the measured hit. All of it comes from the sound, none of it from the tempo. Without clear hits it changes nothing and says so.
 
-The default product path and the fitted response target a bass-drum waveform: instant peak, curved decay spanning most of the beat (~78% of the folded interval at curve 1.8), then a low-sustain release. Onsets arriving mid-Decay are absorbed. The fit leaves timing margin for the next hit; it does not guarantee a physical peak on every beat. Every press starts a fresh listen using audio arriving after that press.
+The fitted response is a bass-drum waveform: instant peak, a decay as long as the hit itself rings, then rest before the next one. Every press starts a fresh listen using audio arriving after that press.
 
-FIND BOOM is a supervisor above the signal chain. It adjusts frequency focus, gate threshold/smoothing, trigger shape, envelope, and slew; it sets auto-gate to zero and disables Climax for the boom response. It leaves the strength volume, output gain, output floor/ceiling, device multipliers, Climax intensity/cycle parameters, and timing delay untouched. The gate is fitted at the preset's own volume, so a fit returns **Input volume** (sensitivity only, Section 2.2) to that position; an input volume of 0 stays 0, and Revert restores the earlier position. Binary trigger level comes from crest factor plus a kick-band boost, clamped to 0.70–0.88. The desktop groups expert settings in a collapsible full-controls section, keeping volume, presets, FIND BOOM, and output limits visible. Design document: [AUTO_LOCK_DESIGN.md](AUTO_LOCK_DESIGN.md).
+FIND BOOM is a supervisor above the signal chain. It adjusts frequency focus, gate threshold/smoothing, trigger shape, envelope, and slew; it sets auto-gate to zero and disables Climax for the boom response. It leaves the strength volume, output gain, output floor/ceiling, device multipliers, Climax intensity/cycle parameters, and timing delay untouched. The gate is fitted at the preset's own volume, so a fit returns **Input volume** (sensitivity only, Section 2.2) to that position; an input volume of 0 stays 0, and Revert restores the earlier position. The trigger is always Hybrid with a binary level of 0.88. The desktop groups expert settings in a collapsible full-controls section, keeping volume, presets, FIND BOOM, and output limits visible. Design document: [AUTO_LOCK_DESIGN.md](AUTO_LOCK_DESIGN.md).
 
 The reversible snapshot includes every tuner-written field, including auto-gate, the Climax enable flag, and preset name. Revert restores that snapshot. Keep finishes an in-progress glide at its fitted target and releases the snapshot. Keep/Revert remain available when a subsequent listen fails or is cancelled. Preset selection cancels the tuner immediately; a manual change to a fitted parameter cancels it without undoing the edit. Until Keep or a manual takeover, autosave writes the pre-lock values for tuner-owned fields.
 
@@ -323,7 +323,7 @@ cd android && ./gradlew assembleDebug
 
 - Stop commands depend on a working process and connection; they do not confirm that a motor physically stopped.
 - No automatic comfort calibration; output limits are user-selected command limits.
-- FIND BOOM is desktop-only and one-shot (press again to re-lock).
+- FIND BOOM is one-shot (press again to re-lock).
 - Android dual-motor: Edge / Edge 2 only.
 - The DSP golden covers synthetic PCM scenarios; live Visualizer capture, scheduling, Bluetooth timing, and physical output require separate checks.
 - `rms_power` / `dominant_frequency` hardwired 0.0 in Rust.

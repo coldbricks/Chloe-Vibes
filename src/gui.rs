@@ -1662,9 +1662,9 @@ impl eframe::App for GuiApp {
                         self.auto_lock.on_button(current_time_ms);
                     }
                     al_resp.on_hover_text(
-                        "Play a track with a kick, press FIND BOOM.\n\
-                         Listens ~4–8s, locks band + gate + boom decay\n\
-                         for maximum dynamic contrast. Then tweak freely.",
+                        "Play a track with bass, press FIND BOOM.\n\
+                         It hears what your LPF / HPF lets through and fits the\n\
+                         threshold and A D S R to the bass hits. Then tweak freely.",
                     );
                     if self.auto_lock.can_revert() {
                         if ui.small_button("Revert").clicked() {
@@ -1787,8 +1787,7 @@ impl eframe::App for GuiApp {
             if !capture_fresh || !self.capture_active.load(Ordering::Acquire) {
                 self.reset_audio_response();
                 if self.settings.use_advanced_processing {
-                    self.auto_lock.tick(current_time_ms, &self.last_spectral,
-                        0.0, false, 0.0, false, 0.0, false, &mut self.settings);
+                    self.auto_lock.tick(current_time_ms, &self.last_spectral, 0.0, false, false, &mut self.settings);
                 }
             } else if self.settings.use_advanced_processing {
                 // ====== NEW PIPELINE (ChloeVibes-derived) ======
@@ -2139,17 +2138,7 @@ impl eframe::App for GuiApp {
                 // AUTO-LOCK supervisor: observes this frame, manages the
                 // listen/commit/glide state machine. Writes only whitelisted
                 // Settings fields (docs/AUTO_LOCK_DESIGN.md).
-                self.auto_lock.tick(
-                    current_time_ms,
-                    &self.last_spectral,
-                    normalized_input,
-                    detected_onset,
-                    envelope_output,
-                    using_rms_fallback,
-                    self.beat_detector.tempo_confidence,
-                    fresh_spectral,
-                    &mut self.settings,
-                );
+                self.auto_lock.tick(current_time_ms, &self.last_spectral, normalized_input, using_rms_fallback, fresh_spectral, &mut self.settings);
             } else {
                 // ====== LEGACY PIPELINE (original Chloe Vibes) ======
                 // Auto-Lock only supervises the advanced pipeline.

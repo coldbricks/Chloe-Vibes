@@ -1,11 +1,12 @@
 // ==========================================================================
-// AutoLockSupervisor.kt -- FIND BOOM (AUTO-LOCK): max-dynamic bass-drum tuner
-// Ported from desktop auto_lock.rs for Android parity.
+// AutoLockSupervisor.kt -- FIND BOOM (AUTO-LOCK): tunes the envelope to the bass
+// Mirror of desktop auto_lock.rs.
 //
-// One button that listens to the playing material and locks the sweet spot:
-//   kick-punch band, gate that opens on hits / closes in the trough,
-//   Hybrid trigger at near-ceiling punch, and a boom envelope whose decay
-//   spans ~78% of the felt beat into a near-zero floor.
+// One press listens to what the user's own LPF / HPF lets through, finds the
+// hits in it, and measures how they slam and how long they ring. The gate line
+// goes where it opens on those hits and closes between them; A, D, S and R
+// become the curve that fits the median hit. All of it comes from the SOUND.
+// TEMPO (beat detection, BPM) has no say here and is never written.
 // ==========================================================================
 
 package com.ashairfoil.chloevibes.audio
@@ -16,7 +17,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 sealed class AutoLockState {
     object Idle : AutoLockState()
@@ -26,11 +26,12 @@ sealed class AutoLockState {
 }
 
 data class LockReport(
-    val bpm: Float,
     val bandLabel: String,
-    val decayMs: Float,
     val gateThreshold: Float,
-    val binaryLevel: Float
+    val attackMs: Float,
+    val decayMs: Float,
+    val sustainLevel: Float,
+    val releaseMs: Float
 )
 
 data class LockParams(
@@ -152,6 +153,7 @@ internal data class FrameSample(
     val tMs: Float,
     val bandEnergies: FloatArray,
     val centroid: Float,
+    /** The level the gate itself saw, behind the user's filter. */
     val preVolumeEnergy: Float,
     val valid: Boolean
 )
@@ -162,44 +164,208 @@ internal data class Glide(
     val to: LockParams
 )
 
-internal data class Features(
-    val ioiMedian: Float,
-    val ioiIqr: Float,
-    val bestBand: Int,
-    val salienceMargin: Float,
-    val crest: Float,
-    val centroidMedian: Float,
-    val silenceRatio: Float,
-    val energyHit: Float,
-    val energyFloor: Float
+/** The bass hits of a few seconds of music: where the line belongs and the curve they have. */
+internal data class Boom(
+    val line: Float,
+    /** How far the line could move and still open on the same hits. */
+    val clearance: Float,
+    val attackMs: Float,
+    val decayMs: Float,
+    val sustain: Float,
+    val releaseMs: Float,
+    val decayCurve: Float
 )
+
+/** Measures the hits in the gate's own level. Mirror of Rust auto_lock::find_boom. */
+internal object BoomFinder {
+    private const val FIRST_LINE = 10
+    private const val LAST_LINE = 96
+    private const val STEP_MS = 10f
+    private const val MIN_HITS = 5
+    /** The toy cannot render more pulses than this, nor rest in shorter gaps. */
+    private const val MAX_HITS_PER_S = 5f
+    private const val MIN_GAP_MS = 120f
+    private const val MAX_OPEN_SHARE = 0.50f
+    private const val MIN_CLEARANCE = 0.04f
+    /** Quieter than this is a leak from above the filter, not bass. */
+    private const val MIN_PEAK = 0.30f
+    /** A bass note swells after it starts; only a rise this slow is a soft attack. */
+    private const val SLAM_MS = 120f
+    const val RELEASE_CURVE = 1.3f
+    private val DECAY_CURVES = floatArrayOf(0.5f, 0.7f, 1f, 1.4f, 1.8f)
+    private val DECAYS_MS = FloatArray(17) { 80f * 1.2f.pow(it) }
+    /** A held note may stay at half, never at full: it throbs. */
+    private val SUSTAINS = FloatArray(6) { 0.1f * it }
+    private val RELEASES_MS = FloatArray(10) { 60f * 1.35f.pow(it) }
+
+    /** When a gate at [line] opens on [level] and how long it stays open. Same hysteresis as [Gate]. */
+    private class Openings(times: FloatArray, level: FloatArray, line: Float) {
+        val at = ArrayList<Float>()
+        val openMs = ArrayList<Float>()
+        val gaps: FloatArray
+
+        init {
+            val close = line - (line * 0.25f).coerceIn(0.005f, 0.08f)
+            var open = false
+            for (i in level.indices) {
+                val now = level[i] > if (open) close else line
+                if (now && !open) at.add(times[i])
+                if (!now && open) openMs.add(times[i] - at.last())
+                open = now
+            }
+            gaps = FloatArray(max(0, at.size - 1)) { at[it + 1] - at[it] }.also { it.sort() }
+        }
+    }
+
+    fun find(times: FloatArray, level: FloatArray): Boom? {
+        if (times.size < 40) return null
+        val (line, clearance) = findLine(times, level) ?: return null
+        return fit(times, level, line, clearance)
+    }
+
+    /**
+     * The line that opens once on every hit: the middle of the widest range in which moving it
+     * changes nothing. Of two such ranges the one with the gate closed most of the time wins,
+     * so a bass drum beats the drone under it.
+     */
+    private fun findLine(times: FloatArray, level: FloatArray): Pair<Float, Float>? {
+        val seconds = (times.last() - times.first()) / 1000f
+        val hits = IntArray(LAST_LINE + 1)
+        val share = FloatArray(LAST_LINE + 1)
+        val clean = BooleanArray(LAST_LINE + 1)
+        for (i in FIRST_LINE..LAST_LINE) {
+            val line = i / 100f
+            val o = Openings(times, level, line)
+            hits[i] = o.at.size
+            share[i] = level.count { it > line } / level.size.toFloat()
+            clean[i] = o.at.size >= MIN_HITS && o.at.size <= MAX_HITS_PER_S * seconds &&
+                share[i] <= MAX_OPEN_SHARE && AutoLockSupervisor.percentileSorted(o.gaps, 0.2f) >= MIN_GAP_MS
+        }
+        var best = 0f
+        var found: Pair<Float, Float>? = null
+        for (i in FIRST_LINE..LAST_LINE) {
+            if (!clean[i]) continue
+            val same = max(1f, 0.1f * hits[i])
+            var low = i
+            var high = i
+            while (low > FIRST_LINE && clean[low - 1] && abs(hits[low - 1] - hits[i]) <= same) low--
+            while (high < LAST_LINE && clean[high + 1] && abs(hits[high + 1] - hits[i]) <= same) high++
+            val clearance = (high - low + 1) / 100f
+            val closed = 1f - share[(low + high) / 2]
+            val score = clearance * closed * closed
+            if (clearance >= MIN_CLEARANCE - 1e-4f && score > best + 1e-6f) {
+                best = score
+                found = Pair((low + high) / 200f, clearance)
+            }
+        }
+        return found
+    }
+
+    /** The envelope whose curve lies closest to the median hit over [line]. */
+    private fun fit(times: FloatArray, level: FloatArray, line: Float, clearance: Float): Boom? {
+        val openings = Openings(times, level, line)
+        val hit = medianHit(times, level, openings.at)
+        if (hit.size < 6 || openings.openMs.isEmpty()) return null
+        val gap = AutoLockSupervisor.percentileSorted(openings.gaps, 0.2f)
+        val open = openings.openMs.toFloatArray().also { it.sort() }.let { AutoLockSupervisor.percentileSorted(it, 0.5f) }
+
+        // The peak, then the ring down to the first quiet moment; after it the toy rests.
+        var peak = 0
+        for (i in 0 until min(hit.size, 30)) if (hit[i] > hit[peak]) peak = i
+        var floor = hit[peak]
+        for (i in peak until hit.size) floor = min(floor, hit[i])
+        val span = max(1e-3f, hit[peak] - floor)
+        if (hit[peak] < MIN_PEAK) return null
+        var rise = 0
+        while (hit[rise] < floor + 0.8f * span) rise++
+        val n = max((gap / STEP_MS).toInt(), 12)
+        val shape = FloatArray(n)
+        for (i in 0 until min(n, hit.size)) {
+            shape[i] = if (i < peak) 1f else (hit[i] - floor) / span
+            if (i >= peak && shape[i] < 0.1f) { shape[i] = 0f; break }
+        }
+
+        val attackMs = if (rise * STEP_MS < SLAM_MS) 20f else rise * STEP_MS
+        val releases = Array(RELEASES_MS.size) { r ->
+            FloatArray(n) { (1f - it * STEP_MS / RELEASES_MS[r]).coerceAtLeast(0f).pow(RELEASE_CURVE) }
+        }
+        val fall = FloatArray(n)
+        var best = Float.MAX_VALUE
+        var boom: Boom? = null
+        for ((d, decay) in DECAYS_MS.withIndex()) {
+            if (d > 2 && decay > 0.85f * gap) break
+            for (curve in DECAY_CURVES) {
+                for (i in 0 until n) fall[i] = (1f - i * STEP_MS / decay).coerceAtLeast(0f).pow(curve)
+                for (sustain in SUSTAINS) {
+                    val held = if (sustain <= EnvelopeProcessor.PLUCK_SUSTAIN) min(open, decay) else open
+                    val end = (held / STEP_MS).roundToInt().coerceIn(1, n)
+                    var body = 0f
+                    for (i in 0 until end) {
+                        val off = sustain + (1f - sustain) * fall[i] - shape[i]
+                        body += off * off
+                    }
+                    val from = sustain + (1f - sustain) * fall[end - 1]
+                    for ((r, release) in releases.withIndex()) {
+                        var error = body
+                        for (i in end until n) {
+                            val off = from * release[i - end] - shape[i]
+                            error += off * off
+                        }
+                        // Of two curves that fit alike: the one that rests, is short and is plain.
+                        val cost = error / n + 0.02f * sustain + 0.001f * abs(curve - 1f) +
+                            (0.01f * decay + 0.002f * RELEASES_MS[r]) / gap
+                        if (cost < best) {
+                            best = cost
+                            boom = Boom(line, clearance, attackMs, decay, sustain, RELEASES_MS[r], curve)
+                        }
+                    }
+                }
+            }
+        }
+        return boom
+    }
+
+    /** Level after each opening, median over the hits, until fewer than half of them still ring. */
+    private fun medianHit(times: FloatArray, level: FloatArray, at: List<Float>): FloatArray {
+        val out = ArrayList<Float>()
+        val cursor = IntArray(at.size)
+        val need = max(3, (at.size + 1) / 2)
+        for (step in 0 until 150) {
+            val now = ArrayList<Float>(at.size)
+            for (k in at.indices) {
+                val t = at[k] + step * STEP_MS
+                if (t > times.last() || k + 1 < at.size && t >= at[k + 1] - 30f) continue
+                while (cursor[k] + 1 < times.size && times[cursor[k] + 1] <= t) cursor[k]++
+                now.add(level[cursor[k]])
+            }
+            if (now.size < need) break
+            now.sort()
+            out.add(AutoLockSupervisor.percentileSorted(now.toFloatArray(), 0.5f))
+        }
+        return out.toFloatArray()
+    }
+}
 
 class AutoLockSupervisor {
 
     companion object {
-        const val N_BANDS: Int = 8
-        val BAND_EDGES = floatArrayOf(
-            20f, 60f, 250f, 500f, 2000f, 4000f, 6000f, 12000f, 20000f
-        )
         const val RING_WINDOW_MS: Float = 8000f
-        const val LISTEN_BUDGET_MS: Float = 15000f
+        /** Long enough to press it in the intro and have it lock when the bass comes in. */
+        const val LISTEN_BUDGET_MS: Float = 30000f
         const val LISTEN_MIN_VALID_MS: Float = 4000f
+        /** With hits this clear there is no need to wait for the full window. */
+        const val EARLY_CLEARANCE: Float = 0.10f
+        const val TRY_EVERY_MS: Float = 250f
         const val GLIDE_MS: Float = 1500f
-        const val SALIENCE_MARGIN: Float = 1.3f
-        const val MIN_LOCK_SCORE: Float = 0.45f
-        const val ONSET_MERGE_MS: Float = 120f
-        const val ONSET_ALIGN_MS: Float = 100f
+        /** With no filter set, FIND BOOM brings Bass Drum's own. */
+        const val BOOM_LPF_HZ: Float = 120f
         const val VALID_ENERGY: Float = 0.002f
 
-        fun bandLabel(band: Int): String = when (band) {
-            0 -> "Sub"
-            1 -> "Bass"
-            2 -> "Lo-Mid"
-            3 -> "Mid"
-            4 -> "Hi-Mid"
-            5 -> "Pres"
-            6 -> "Brill"
-            else -> "Air"
+        fun bandLabel(mode: FrequencyMode, hz: Float): String = when (mode) {
+            FrequencyMode.Full -> "FULL"
+            FrequencyMode.LowPass -> "LPF %.0f Hz".format(hz)
+            FrequencyMode.HighPass -> "HPF %.0f Hz".format(hz)
+            FrequencyMode.BandPass -> "BPF %.0f Hz".format(hz)
         }
 
         fun percentileSorted(sorted: FloatArray, p: Float): Float {
@@ -221,8 +387,11 @@ class AutoLockSupervisor {
         private set
 
     private var listenFromMs: Float = 0f
+    /** Start of the audio that may be judged; moves up when the user moves the filter. */
+    private var heardFromMs: Float = 0f
+    private var nextTryMs: Float = 0f
+    private var heardFilter: Pair<FrequencyMode, Float>? = null
     private val frames = ArrayDeque<FrameSample>()
-    private val onsets = ArrayDeque<Float>()
     private var glide: Glide? = null
     private var expected: LockParams? = null
 
@@ -244,9 +413,8 @@ class AutoLockSupervisor {
 
     fun reportLine(): String? {
         val r = lastReport ?: return null
-        val punchPct = (r.binaryLevel * 100f).coerceIn(0f, 100f).roundToInt()
-        return "%.0f BPM · %s · decay %.0fms · gate %.2f · punch %d%%".format(
-            r.bpm, r.bandLabel, r.decayMs, r.gateThreshold, punchPct
+        return "%s · line %.0f%% · A %.0f · D %.0f · S %.0f%% · R %.0f".format(
+            r.bandLabel, r.gateThreshold * 100f, r.attackMs, r.decayMs, r.sustainLevel * 100f, r.releaseMs
         )
     }
 
@@ -260,6 +428,9 @@ class AutoLockSupervisor {
 
     fun startListening(nowMs: Float) {
         listenFromMs = nowMs
+        heardFromMs = nowMs
+        nextTryMs = 0f
+        heardFilter = null
         state = AutoLockState.Listening(validAudioMs = 0f, elapsedBudgetMs = 0f)
     }
 
@@ -288,8 +459,7 @@ class AutoLockSupervisor {
     fun pushFrame(
         currentTimeMs: Float,
         spectral: SpectralData,
-        preVolumeEnergy: Float,
-        isOnset: Boolean
+        preVolumeEnergy: Float
     ) {
         val valid = preVolumeEnergy >= VALID_ENERGY
         val sample = FrameSample(
@@ -301,25 +471,14 @@ class AutoLockSupervisor {
         )
         frames.addLast(sample)
 
-        if (isOnset && valid) {
-            val lastOnset = onsets.peekLast()
-            if (lastOnset == null || currentTimeMs - lastOnset >= ONSET_MERGE_MS) {
-                onsets.addLast(currentTimeMs)
-            }
-        }
-
         val cutoff = currentTimeMs - RING_WINDOW_MS
         while (frames.isNotEmpty() && frames.first.tMs < cutoff) {
             frames.removeFirst()
-        }
-        while (onsets.isNotEmpty() && onsets.first < cutoff) {
-            onsets.removeFirst()
         }
     }
 
     fun update(
         nowMs: Float,
-        engineConfidence: Float,
         currentParams: ProcessingParams
     ): ProcessingParams {
         var params = currentParams
@@ -348,15 +507,19 @@ class AutoLockSupervisor {
 
         val listening = state as? AutoLockState.Listening
         if (listening != null) {
-            val validMs = calculateValidWindowMs(listenFromMs)
+            val filter = Pair(params.frequencyMode, params.targetFrequency)
+            if (heardFilter != null && heardFilter != filter) heardFromMs = nowMs
+            heardFilter = filter
+            val validMs = calculateValidWindowMs(heardFromMs)
             val elapsedBudget = max(0f, nowMs - listenFromMs)
             state = AutoLockState.Listening(validMs, elapsedBudget)
 
-            val canTryEarly = validMs >= LISTEN_MIN_VALID_MS
             val budgetExhausted = elapsedBudget >= LISTEN_BUDGET_MS
-
-            if (canTryEarly || budgetExhausted) {
-                params = tryCommit(nowMs, engineConfidence, params)
+            if (budgetExhausted && validMs < LISTEN_MIN_VALID_MS) {
+                state = AutoLockState.NoLock("not enough audio")
+            } else if (budgetExhausted || validMs >= LISTEN_MIN_VALID_MS && nowMs >= nextTryMs) {
+                nextTryMs = nowMs + TRY_EVERY_MS
+                params = tryCommit(nowMs, params, validMs, budgetExhausted)
             }
         }
 
@@ -380,38 +543,25 @@ class AutoLockSupervisor {
 
     private fun tryCommit(
         nowMs: Float,
-        engineConfidence: Float,
-        params: ProcessingParams
+        params: ProcessingParams,
+        validMs: Float,
+        lastChance: Boolean
     ): ProcessingParams {
-        val features = estimate(listenFromMs)
-        if (features == null) {
-            val elapsedBudget = max(0f, nowMs - listenFromMs)
-            if (elapsedBudget < LISTEN_BUDGET_MS) return params
-            state = AutoLockState.NoLock("not enough audio")
+        // The user's own filter decides what counts as boom. Only without one is it brought along.
+        val filtered = params.frequencyMode != FrequencyMode.Full
+        val mode = if (filtered) params.frequencyMode else FrequencyMode.LowPass
+        val hz = if (filtered) params.targetFrequency else BOOM_LPF_HZ
+        val heard = frames.filter { it.tMs >= heardFromMs }
+        val times = FloatArray(heard.size) { heard[it].tMs }
+        val level = if (filtered) FloatArray(heard.size) { heard[it].preVolumeEnergy } else gateLevel(heard, mode, hz)
+        val boom = BoomFinder.find(times, level)
+        if (boom == null || boom.clearance < EARLY_CLEARANCE && validMs < RING_WINDOW_MS - 500f && !lastChance) {
+            if (lastChance) state = AutoLockState.NoLock("no clear bass hits")
             return params
         }
 
-        val ownConf = if (features.ioiMedian > 0f) {
-            (1f - 4f * (features.ioiIqr / features.ioiMedian)).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-        val conf = max(engineConfidence, ownConf)
-        val marginNorm = ((features.salienceMargin - 1f) / 1.5f).coerceIn(0f, 1f)
-        val crestNorm = ((features.crest - 1f) / 5f).coerceIn(0f, 1f)
-        val score = 0.45f * conf +
-            0.25f * marginNorm +
-            0.15f * (1f - features.silenceRatio) +
-            0.15f * crestNorm
-
-        if (conf < 0.35f || score < MIN_LOCK_SCORE) {
-            val elapsedBudget = max(0f, nowMs - listenFromMs)
-            if (elapsedBudget < LISTEN_BUDGET_MS) return params
-            state = AutoLockState.NoLock("no steady rhythm")
-            return params
-        }
-
-        val target = mapFeatures(features, params)
+        val centroids = heard.filter { it.valid }.map { it.centroid }.sorted().toFloatArray()
+        val target = mapBoom(boom, mode, hz, percentileSorted(centroids, 0.5f))
         if (snapshot == null) {
             snapshot = LockParams.capture(params)
             volumeBeforeLock = params.mainVolume
@@ -432,223 +582,56 @@ class AutoLockSupervisor {
         )
         expected = LockParams.capture(committed)
 
-        val beatMs = BeatDetector.foldToPerceptualBeat(features.ioiMedian)
-        val bpm = if (beatMs > 1f) 60000f / beatMs else 0f
         lastReport = LockReport(
-            bpm = bpm,
-            bandLabel = bandLabel(features.bestBand),
-            decayMs = target.decayMs,
+            bandLabel = bandLabel(mode, hz),
             gateThreshold = target.gateThreshold,
-            binaryLevel = target.binaryLevel
+            attackMs = target.attackMs,
+            decayMs = target.decayMs,
+            sustainLevel = target.sustainLevel,
+            releaseMs = target.releaseMs
         )
         state = AutoLockState.Locked(
-            scorePercent = (score * 100f).roundToInt(),
+            scorePercent = (50f + 50f * (boom.clearance / 0.20f).coerceAtMost(1f)).roundToInt(),
             report = lastReport
         )
         return committed
     }
 
-    internal fun estimate(fromMs: Float): Features? {
-        val activeFrames = frames.filter { it.tMs >= fromMs }
-        if (activeFrames.size < 40) return null
-
-        val silent = activeFrames.count { !it.valid }
-        val silenceRatio = silent.toFloat() / activeFrames.size.toFloat()
-
-        val activeOnsets = onsets.filter { it >= fromMs }
-        if (activeOnsets.size < 8) return null
-
-        val iois = mutableListOf<Float>()
-        for (i in 1 until activeOnsets.size) {
-            val diff = activeOnsets[i] - activeOnsets[i - 1]
-            if (diff in 150f..2000f) {
-                iois.add(diff)
+    /** What the gate would have seen behind another filter. The first pass only settles the headroom. */
+    private fun gateLevel(heard: List<FrameSample>, mode: FrequencyMode, hz: Float): FloatArray {
+        val headroom = GateHeadroomTracker()
+        val level = FloatArray(heard.size)
+        repeat(2) {
+            for (i in heard.indices) {
+                val dt = if (i == 0) 0f else (heard[i].tMs - heard[i - 1].tMs) / 1000f
+                val energy = SpectralAnalyzer.extractEnergy(SpectralData(bandEnergies = heard[i].bandEnergies), mode, hz)
+                level[i] = headroom.observe(energy, dt, true, mode, hz)
             }
         }
-        if (iois.size < 5) return null
-        iois.sort()
-        val sortedIois = iois.toFloatArray()
-        val ioiMedian = percentileSorted(sortedIois, 0.5f)
-        val ioiIqr = percentileSorted(sortedIois, 0.75f) - percentileSorted(sortedIois, 0.25f)
-
-        val deltaRows = ArrayList<FloatArray>(activeFrames.size)
-        val alignedRows = ArrayList<Boolean>(activeFrames.size)
-        for (i in 1 until activeFrames.size) {
-            val prev = activeFrames[i - 1]
-            val curr = activeFrames[i]
-            val row = FloatArray(N_BANDS)
-            for (b in 0 until N_BANDS) {
-                row[b] = max(0f, curr.bandEnergies[b] - prev.bandEnergies[b])
-            }
-            deltaRows.add(row)
-            val isAligned = activeOnsets.any { o -> curr.tMs >= o && curr.tMs - o <= ONSET_ALIGN_MS }
-            alignedRows.add(isAligned)
-        }
-
-        val punch = FloatArray(N_BANDS)
-        for (b in 0 until N_BANDS) {
-            val hitPeaks = mutableListOf<Float>()
-            for (o in activeOnsets) {
-                var peak = 0f
-                var inWindow = false
-                for (i in 1 until activeFrames.size) {
-                    val t = activeFrames[i].tMs
-                    if (t >= o && t - o <= ONSET_ALIGN_MS) {
-                        inWindow = true
-                        peak = max(peak, deltaRows[i - 1][b])
-                    } else if (t > o + ONSET_ALIGN_MS) {
-                        break
-                    }
-                }
-                if (inWindow) hitPeaks.add(peak)
-            }
-            if (hitPeaks.isEmpty()) continue
-            hitPeaks.sort()
-            val sortedPeaks = hitPeaks.toFloatArray()
-            val hitHeight = percentileSorted(sortedPeaks, 0.5f)
-            val reliability = hitPeaks.count { it > 1e-4f }.toFloat() / hitPeaks.size.coerceAtLeast(1).toFloat()
-
-            var floorSum = 0f
-            var floorN = 0
-            for (i in 0 until deltaRows.size) {
-                if (!alignedRows[i]) {
-                    floorSum += deltaRows[i][b]
-                    floorN++
-                }
-            }
-            val floor = floorSum / max(1, floorN).toFloat()
-            val contrast = hitHeight / (hitHeight + 3f * floor + 1e-6f)
-            punch[b] = hitHeight * reliability * contrast
-        }
-
-        val order = (0 until N_BANDS).sortedByDescending { punch[it] }
-        val bestBand = order[0]
-        val salienceMargin = if (punch[order[1]] > 1e-6f) punch[bestBand] / punch[order[1]] else Float.POSITIVE_INFINITY
-
-        val energies = activeFrames.filter { it.valid }.map { it.preVolumeEnergy }.sorted().toFloatArray()
-        if (energies.isEmpty()) return null
-        val crest = percentileSorted(energies, 0.95f) / max(1e-4f, percentileSorted(energies, 0.50f))
-
-        val centroids = activeFrames.filter { it.valid }.map { it.centroid }.sorted().toFloatArray()
-        val centroidMedian = percentileSorted(centroids, 0.5f)
-
-        val (gateMode, gateFrequency) = frequencyFocus(bestBand, salienceMargin, crest, 0f)
-        val gateEnergies = mutableListOf<Float>()
-        val hitE = mutableListOf<Float>()
-        val floorE = mutableListOf<Float>()
-        for (f in activeFrames) {
-            if (!f.valid) continue
-            val onHit = activeOnsets.any { o -> f.tMs >= o && f.tMs - o <= ONSET_ALIGN_MS }
-            val spectral = SpectralData(bandEnergies = f.bandEnergies)
-            val targetEnergy = SpectralAnalyzer.extractEnergy(spectral, gateMode, gateFrequency)
-            val gateEnergy = (targetEnergy * 6f).coerceIn(0f, 1f).pow(0.65f)
-            gateEnergies.add(gateEnergy)
-            if (onHit) hitE.add(gateEnergy) else floorE.add(gateEnergy)
-        }
-        gateEnergies.sort()
-        hitE.sort()
-        floorE.sort()
-
-        val energyHit = if (hitE.isEmpty()) {
-            percentileSorted(gateEnergies.toFloatArray(), 0.90f)
-        } else {
-            percentileSorted(hitE.toFloatArray(), 0.50f)
-        }
-        val energyFloor = if (floorE.isEmpty()) {
-            percentileSorted(gateEnergies.toFloatArray(), 0.20f)
-        } else {
-            percentileSorted(floorE.toFloatArray(), 0.50f)
-        }
-
-        return Features(
-            ioiMedian = ioiMedian,
-            ioiIqr = ioiIqr,
-            bestBand = bestBand,
-            salienceMargin = salienceMargin,
-            crest = crest,
-            centroidMedian = centroidMedian,
-            silenceRatio = silenceRatio,
-            energyHit = energyHit,
-            energyFloor = energyFloor
-        )
+        return level
     }
 
-    private fun frequencyFocus(
-        bestBand: Int,
-        salienceMargin: Float,
-        crest: Float,
-        previousTarget: Float
-    ): Pair<FrequencyMode, Float> {
-        return if (salienceMargin >= SALIENCE_MARGIN) {
-            when (bestBand) {
-                0 -> Pair(FrequencyMode.LowPass, BAND_EDGES[1])
-                1 -> Pair(FrequencyMode.LowPass, BAND_EDGES[2])
-                2, 3 -> Pair(FrequencyMode.BandPass, sqrt(BAND_EDGES[bestBand] * BAND_EDGES[bestBand + 1]))
-                else -> Pair(FrequencyMode.HighPass, BAND_EDGES[bestBand])
-            }
-        } else if (crest >= 2f || bestBand <= 1) {
-            Pair(FrequencyMode.LowPass, BAND_EDGES[2])
-        } else {
-            Pair(FrequencyMode.Full, previousTarget)
-        }
-    }
-
-    internal fun mapFeatures(f: Features, params: ProcessingParams): LockParams {
-        val t = BeatDetector.foldToPerceptualBeat(f.ioiMedian)
-        val (frequencyMode, targetFrequency) = frequencyFocus(
-            f.bestBand,
-            f.salienceMargin,
-            f.crest,
-            params.targetFrequency
-        )
-
-        val kickBand = f.bestBand <= 1
-        val (triggerMode, hybridBlend, dynamicCurve) = if (kickBand || f.crest >= 2f) {
-            val blend = if (f.crest >= 4f) 0.72f else if (f.crest >= 2.5f) 0.62f else 0.55f
-            Triple(TriggerMode.Hybrid, blend, 1.15f)
-        } else if (f.crest >= 1.5f) {
-            Triple(TriggerMode.Hybrid, 0.45f, 1.35f)
-        } else {
-            Triple(TriggerMode.Dynamic, params.hybridBlend, 1.7f)
-        }
-
-        val crestN = ((f.crest - 1f) / 5f).coerceIn(0f, 1f)
-        val bandBoost = if (kickBand) 0.06f else 0f
-        val binaryLevel = (0.72f + 0.12f * crestN + bandBoost).coerceIn(0.70f, 0.88f)
-
-        val decayMs = (0.78f * t).coerceIn(80f, 1600f)
-        val sustainTarget = 0.08f
-        val releaseTarget = (0.50f * t).coerceIn(80f, 1200f)
-
-        val cn = ((f.centroidMedian - 100f) / 4000f).coerceIn(0f, 1f)
-        val sustainLevel = (sustainTarget / (1f - 0.25f * cn)).coerceIn(0f, 1f)
-        val releaseMs = (releaseTarget / (1f + 0.4f * (1f - cn))).coerceIn(0.5f, 5000f)
-
-        val span = max(0f, f.energyHit - f.energyFloor)
-        var gateThreshold = f.energyFloor + span * 0.22f
-        val cap = max(0.02f, f.energyHit * 0.55f)
-        gateThreshold = gateThreshold.coerceIn(0.02f, cap).coerceIn(0.02f, 0.45f)
-        val gateSmoothing = if (f.crest >= 2.5f) 0.04f else 0.08f
-        val outputSlewMs = (0.10f * t).coerceIn(30f, 55f)
-
+    internal fun mapBoom(boom: Boom, mode: FrequencyMode, hz: Float, centroid: Float): LockParams {
+        // The envelope bends S and R by the brightness of the sound; undo that, so the toy gets the fitted curve.
+        val bright = ((centroid - 100f) / 4000f).coerceIn(0f, 1f)
         return LockParams(
-            frequencyMode = frequencyMode,
-            targetFrequency = targetFrequency,
-            triggerMode = triggerMode,
-            binaryLevel = binaryLevel,
-            hybridBlend = hybridBlend,
+            frequencyMode = mode,
+            targetFrequency = hz,
+            triggerMode = TriggerMode.Hybrid,
+            binaryLevel = 0.88f,
+            hybridBlend = 0.70f,
             thresholdKnee = 0.15f,
-            dynamicCurve = dynamicCurve,
-            attackMs = 20f,
-            decayMs = decayMs,
-            sustainLevel = sustainLevel,
-            releaseMs = releaseMs,
+            dynamicCurve = 1.15f,
+            attackMs = boom.attackMs,
+            decayMs = boom.decayMs,
+            sustainLevel = (boom.sustain / (1f - 0.25f * bright)).coerceIn(0f, 1f),
+            releaseMs = boom.releaseMs / (1f + 0.4f * (1f - bright)),
             attackCurve = 0.7f,
-            decayCurve = 1.8f,
-            releaseCurve = 1.3f,
-            outputSlewMs = outputSlewMs,
-            gateThreshold = gateThreshold,
-            gateSmoothing = gateSmoothing,
+            decayCurve = boom.decayCurve,
+            releaseCurve = BoomFinder.RELEASE_CURVE,
+            outputSlewMs = 30f,
+            gateThreshold = boom.line,
+            gateSmoothing = 0.04f,
             autoGateAmount = 0f,
             climaxEnabled = false
         )

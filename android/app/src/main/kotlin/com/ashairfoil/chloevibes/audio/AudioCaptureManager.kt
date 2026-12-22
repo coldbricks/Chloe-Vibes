@@ -1234,11 +1234,10 @@ class AudioCaptureManager(private val context: Context) {
 
             // AUTO-LOCK supervisor: observes frame, manages listen/commit/glide
             if (freshCapture) {
-                autoLock.pushFrame(currentTimeMs, spectralData, gateEnergy, detectedOnset)
+                autoLock.pushFrame(currentTimeMs, spectralData, gateEnergy)
             }
             val updatedParams = autoLock.update(
                 currentTimeMs,
-                state.beatDetector.tempoConfidence,
                 params
             )
             if (updatedParams !== params) {
