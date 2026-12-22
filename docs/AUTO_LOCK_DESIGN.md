@@ -43,8 +43,13 @@ tests cover the engine, not this parameter-fitting controller.
 The fitted fields are frequency focus, trigger parameters, envelope timing
 and curves, output slew, gate threshold, and gate smoothing. A fit sets
 auto-gate to zero and disables Climax to isolate the boom response. It does
-not adjust `main_volume`, `output_gain`, `min_vibe`, `max_vibe`, device
+not adjust `strength_volume`, `output_gain`, `min_vibe`, `max_vibe`, device
 multipliers, Climax intensity/cycle parameters, or timing delay.
+
+`main_volume` (Input volume) is the trigger's sensitivity and does not set
+strength. The gate threshold is fitted at the preset's own volume, so a fit
+returns the slider there. A slider at 0 stays at 0, so a fit never wakes a
+silenced toy. Revert restores the earlier position.
 
 `binary_level` is derived from crest factor plus a kick-band boost and
 clamped to 0.70–0.88. It is not fitted to measured motor strength. Output

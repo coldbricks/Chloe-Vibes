@@ -38,20 +38,24 @@ class Gate {
     /**
      * Process one frame. Returns whether the gate is open.
      *
-     * @param energy current audio energy level (0.0 - 1.0)
+     * @param energy current audio energy level (0.0 - 1.0), with INPUT VOLUME on it
      * @param manualThreshold user-set threshold (0.0 - 1.0)
      * @param autoGateAmount blend between manual and auto (0.0 = manual, 1.0 = auto)
      * @param smoothing gate smoothing amount (0.0 = instant, 1.0 = very smooth)
+     * @param atPreset the same level at the preset's own volume. Auto-gate learns its
+     *   threshold from this one. Learning from [energy] would move the line along with
+     *   the slider, cancel it, and change how hard every hit lands.
      */
     fun process(
         energy: Float,
         manualThreshold: Float,
         autoGateAmount: Float,
-        smoothing: Float
+        smoothing: Float,
+        atPreset: Float = energy
     ): Boolean {
         // Auto-gate: maintain energy histogram and calculate optimal threshold
         if (autoGateAmount > 0f) {
-            val bin = (energy * 99f).roundToInt().coerceIn(0, 99)
+            val bin = (atPreset * 99f).roundToInt().coerceIn(0, 99)
             histogram[bin] += 1f
             histogramSamples += 1f
             frameCount++

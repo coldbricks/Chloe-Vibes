@@ -517,21 +517,25 @@ impl Gate {
 
     /// Process one frame. Returns whether the gate is open.
     ///
-    /// - `energy`: current audio energy level (0.0 - 1.0)
+    /// - `heard`: current audio energy level (0.0 - 1.0), with INPUT VOLUME on it
+    /// - `at_preset`: the same level at the preset's own volume. Auto-gate learns its
+    ///   threshold from this one. Learning from `heard` would move the line along with
+    ///   the slider, cancel it, and change how hard every hit lands.
     /// - `manual_threshold`: user-set threshold (0.0 - 1.0)
     /// - `auto_gate_amount`: blend between manual and auto (0.0 = manual, 1.0 = auto)
     /// - `smoothing`: gate smoothing amount (0.0 = instant, 1.0 = very smooth)
     /// - `threshold_knee`: width of soft threshold region (0.0 = hard edge)
     pub fn process(
         &mut self,
-        energy: f32,
+        heard: f32,
+        at_preset: f32,
         manual_threshold: f32,
         auto_gate_amount: f32,
         smoothing: f32,
     ) -> bool {
         // Auto-gate: maintain energy histogram and calculate optimal threshold
         if auto_gate_amount > 0.0 {
-            let bin = (energy * 99.0).round() as usize;
+            let bin = (at_preset * 99.0).round() as usize;
             let bin = bin.min(99);
             self.histogram[bin] += 1.0;
             self.histogram_samples += 1.0;
@@ -602,9 +606,9 @@ impl Gate {
         } else if effective_threshold <= 0.001 {
             true
         } else if !self.was_open {
-            energy > open_threshold
+            heard > open_threshold
         } else {
-            energy > close_threshold
+            heard > close_threshold
         };
 
         // Asymmetric smoothing: instant open, smooth close.
@@ -1697,6 +1701,9 @@ impl ClimaxEngine {
             .max(0.0)
     }
 
+    /// Every beat it builds on is one the toy plays.
+    #[allow(dead_code)] // Public compatibility API; the app uses the variant with the preset's unheard pulse.
+    #[allow(clippy::too_many_arguments)]
     pub fn process(
         &mut self,
         input: f32,
@@ -1713,6 +1720,53 @@ impl ClimaxEngine {
         surge_boost: f32,
         pulse_depth: f32,
         pattern: ClimaxPattern,
+    ) -> f32 {
+        self.process_with_unheard_pulse(
+            input,
+            energy,
+            gate_open,
+            is_onset,
+            onset_strength,
+            current_time_ms,
+            enabled,
+            intensity,
+            build_up_ms,
+            tease_ratio,
+            tease_drop,
+            surge_boost,
+            pulse_depth,
+            pattern,
+            input,
+            gate_open,
+            0.0,
+        )
+    }
+
+    /// With INPUT VOLUME down the boost builds up on the preset's own beats, wherever the
+    /// slider stands. `pulse` is what an onset's boost needs to be felt, also the preset's
+    /// own, unheard one. `is_heard` is the toy's own gate, `gate_open` the music's.
+    /// `peak_late_ms` is how much later than the preset's pulse the toy's is at full: the
+    /// boost is as far as it was then.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_with_unheard_pulse(
+        &mut self,
+        input: f32,
+        energy: f32,
+        gate_open: bool,
+        is_onset: bool,
+        onset_strength: f32,
+        current_time_ms: f32,
+        enabled: bool,
+        intensity: f32,
+        build_up_ms: f32,
+        tease_ratio: f32,
+        tease_drop: f32,
+        surge_boost: f32,
+        pulse_depth: f32,
+        pattern: ClimaxPattern,
+        pulse: f32,
+        is_heard: bool,
+        peak_late_ms: f32,
     ) -> f32 {
         // Allow envelope velocity overshoot headroom through when climax is off.
         let dry = input.clamp(0.0, 1.20);
@@ -1809,7 +1863,7 @@ impl ClimaxEngine {
         // ---- Onset boost: scales with cycle progression ----
         // A drum hit during surge should feel like being pushed over the edge.
         // Early in cycle: modest bump. During surge: devastating impact.
-        if is_onset && gate_open && dry > 0.001 {
+        if is_onset && gate_open && pulse > 0.001 {
             let onset_scale = 0.14 + 0.22 * ramp; // 0.14 → 0.36 across cycle
             self.onset_boost =
                 (self.onset_boost + onset_scale * onset_strength.clamp(0.0, 2.5)).min(0.70);
@@ -1837,7 +1891,7 @@ impl ClimaxEngine {
             + 0.22 * self.micro_phase3.sin()
             + 0.11 * self.micro_phase4.sin()
             + 0.10 * self.micro_phase5.sin();
-        let pulse = 1.0 - pulse_depth + pulse_depth * (0.5 + 0.5 * pulse_raw);
+        let micro_pulse = 1.0 - pulse_depth + pulse_depth * (0.5 + 0.5 * pulse_raw);
 
         // ---- Sub-harmonic resonance: scales with progression ----
         // Cap sub-harmonic rate in the motor-expressible band (≤5 Hz).
@@ -1880,8 +1934,8 @@ impl ClimaxEngine {
         let momentum_bonus = self.arousal_momentum * 0.7;
         let arousal_gain = (1.0 + (1.2 + momentum_bonus) * ramp) * (1.0 + intensity * 0.40);
         // Dry silence (micro-pause / boom rest): no residual boost re-injection.
-        let gated_boost = if gate_open && dry > 0.001 {
-            self.onset_boost
+        let gated_boost = if is_heard && dry > 0.001 {
+            self.onset_boost + peak_late_ms * 0.0007
         } else {
             0.0
         };
@@ -1902,7 +1956,7 @@ impl ClimaxEngine {
             (dry * arousal_gain
                 * tease_factor
                 * surge_factor
-                * pulse
+                * micro_pulse
                 * sub_resonance
                 * chaos_mod
                 * breathing_mod
@@ -2025,6 +2079,370 @@ pub fn map_output(shaped: f32, min_vibe: f32, max_vibe: f32, gain: f32, is_silen
     ((min_vibe + shaped * (max_vibe - min_vibe)) * gain.max(0.0)).clamp(0.0, max_vibe)
 }
 
+// ---------------------------------------------------------------------------
+// INPUT VOLUME: the trigger's sensitivity, never the strength
+// ---------------------------------------------------------------------------
+
+/// Strengths a stored setting may carry. Every preset sits inside (0.80 to 2.80).
+pub const MIN_STRENGTH_VOLUME: f32 = 0.5;
+pub const MAX_STRENGTH_VOLUME: f32 = 3.0;
+/// Bass Drum's own volume, the default preset.
+pub const DEFAULT_STRENGTH_VOLUME: f32 = 1.90;
+
+/// One frame's input behind the INPUT VOLUME fork. The slider moves what the
+/// trigger hears and nothing else: it is a sensitivity control, never an intensity
+/// one. At a preset's own volume all three are the numbers this engine always used.
+/// Mirrors ForkedInput in AudioCaptureManager.kt.
+///
+/// The toy follows the stronger of two voices. The first plays what crosses the
+/// THRESHOLD line at the preset's own volume, on the same frame and as hard as the
+/// preset plays it; with the slider down it waits until the moment crosses there
+/// too, and a kick it hears late still lands as hard ([`LateKick`]). The second
+/// ([`SecondVoice`]) plays what crosses only because the slider is up. One voice
+/// cannot do both: a kick's first capture window often holds only part of its
+/// attack, and a slider that lets that part cross would start the kick there, with
+/// the strength of a quiet one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForkedInput {
+    /// What the gate compares with THRESHOLD: the capture with the slider on it.
+    pub gate: f32,
+    /// `gate` on the scale of `energy`, for the onset checks that belong to the trigger.
+    pub heard: f32,
+    /// What the envelope and climax stages turn into strength: the same moment
+    /// at the preset's own volume, wherever the slider sits. 0 when it leaves nothing to hear.
+    pub energy: f32,
+}
+
+/// A stored strength volume, made safe: nobody can see or move it, so a slider
+/// saved at an extreme must not leave every hit faint or pinned.
+pub fn clean_strength_volume(stored: f32) -> f32 {
+    if stored.is_finite() {
+        stored.clamp(MIN_STRENGTH_VOLUME, MAX_STRENGTH_VOLUME)
+    } else {
+        DEFAULT_STRENGTH_VOLUME
+    }
+}
+
+/// How much hotter (over 1) or cooler than its preset the trigger's input runs. 0 is silence.
+pub fn input_sensitivity(volume: f32, strength_volume: f32) -> f32 {
+    let volume = if volume.is_finite() {
+        volume.max(0.0)
+    } else {
+        0.0
+    };
+    volume / clean_strength_volume(strength_volume)
+}
+
+/// Fork one frame. `at_preset` is the normalized capture at the preset's own
+/// volume, `gate` the same capture as the trigger hears it.
+pub fn fork_input(at_preset: f32, gate: f32, strength_volume: f32) -> ForkedInput {
+    ForkedInput {
+        gate,
+        heard: (gate * strength_volume).clamp(0.0, 1.0),
+        energy: if gate > 0.0 {
+            (at_preset * strength_volume).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+/// With INPUT VOLUME down the gate hears a kick a capture window or two later than at
+/// the preset's own volume, and at its loudest. It is still the same kick and lands as
+/// hard as the preset plays it: the preset's own voice runs along unheard, and the late
+/// hit is that one's pulse, started later. Stepped every frame while the slider is down.
+/// Mirrors LateKick in AudioCaptureManager.kt.
+#[derive(Default)]
+pub struct LateKick {
+    own_ms: Option<f32>,
+    kick_ms: Option<f32>,
+    own_level: f32,
+    own_peak: f32,
+    is_late: bool,
+    limit: f32,
+    share: f32,
+    fired_ms: Option<f32>,
+    late_ms: f32,
+}
+
+impl LateKick {
+    /// Two capture windows and a frame: the slowest capture runs 20 times a second.
+    const SAME_KICK_MS: f32 = 120.0;
+    /// The envelope starts a pulse at full when its ATTACK is shorter than this.
+    const INSTANT_ATTACK_MS: f32 = 50.0;
+
+    /// The toy has started since the preset's last pulse did.
+    pub fn has_played(&self) -> bool {
+        matches!((self.fired_ms, self.own_ms), (Some(fired), Some(own)) if fired >= own)
+    }
+
+    /// The preset's own voice this frame, unheard, at `level`; it `fired` a pulse.
+    pub fn follow(&mut self, now_ms: f32, fired: bool, level: f32) {
+        if fired {
+            self.own_ms = Some(now_ms);
+            self.kick_ms = Some(now_ms);
+            self.own_peak = 0.0;
+        }
+        self.own_level = level;
+        self.own_peak = self.own_peak.max(level);
+    }
+
+    /// The beat the preset played ahead of time comes now.
+    pub fn arrive(&mut self, now_ms: f32) {
+        if self.own_ms.is_some() {
+            self.kick_ms = Some(now_ms);
+        }
+    }
+
+    /// The preset started this kick a moment ago.
+    pub fn is_running(&self, now_ms: f32) -> bool {
+        self.kick_ms
+            .is_some_and(|kick| now_ms - kick <= Self::SAME_KICK_MS)
+    }
+
+    /// What the toy gets of the slider's voice at `level`: a late hit follows the
+    /// preset's pulse up while the gate `is_open`, never passes its peak, and fades from
+    /// where it is. A hit in a sound the preset holds is as strong as its moment.
+    pub fn play(&mut self, now_ms: f32, fired: bool, is_open: bool, level: f32) -> f32 {
+        if fired {
+            self.is_late = self.is_running(now_ms);
+            self.limit = 0.0;
+            self.share = 1.0;
+            self.fired_ms = Some(now_ms);
+            self.late_ms = match self.own_ms {
+                Some(own) if self.is_late => now_ms - own,
+                _ => 0.0,
+            };
+        }
+        if !self.is_late {
+            return level;
+        }
+        self.limit = self.limit.max(self.own_peak);
+        if !is_open {
+            return (level * self.share).min(self.limit);
+        }
+        let toy = level.min(self.limit).max(self.own_level);
+        self.share = if level > 0.0 { toy / level } else { 1.0 };
+        toy
+    }
+
+    /// What is left of ATTACK for the slider's pulse: a late one is at full together
+    /// with the preset's, not a second time after it.
+    pub fn attack_ms(&self, now_ms: f32, attack_ms: f32) -> f32 {
+        match self.fired_ms {
+            Some(fired) if self.is_late && now_ms - fired < attack_ms => {
+                (attack_ms - self.late_ms).max(now_ms - fired)
+            }
+            _ => attack_ms,
+        }
+    }
+
+    /// How much later than the preset's pulse the toy's is at full: its delay, less the
+    /// ATTACK that caught it up.
+    pub fn peak_late_ms(&self, attack_ms: f32) -> f32 {
+        if !self.is_late {
+            0.0
+        } else if attack_ms < Self::INSTANT_ATTACK_MS {
+            self.late_ms
+        } else {
+            (self.late_ms - attack_ms).max(0.0)
+        }
+    }
+}
+
+/// The second voice behind INPUT VOLUME: its own gate and envelope. Slider up, it plays
+/// what crosses only there, as soft as a hit right at the line. Slider down, it is the
+/// preset, unheard, with everything the preset does: its gate, the beats it plays ahead of
+/// time, what CLIMAX builds on; [`LateKick`] holds the toy to it. At the preset's own
+/// volume it rests. Mirrors SecondVoice in AudioCaptureManager.kt.
+pub struct SecondVoice {
+    gate: Gate,
+    envelope: EnvelopeProcessor,
+    late_kick: LateKick,
+    is_raised: bool,
+    is_lowered: bool,
+    is_over: bool,
+    is_beat: bool,
+    level: f32,
+    is_first_open: bool,
+    /// With the slider down, what the preset's own pulse started with: its energy, and its
+    /// onset or 0 when the gate alone started it.
+    pub own_energy: f32,
+    pub own_onset: f32,
+    /// The last [`SecondVoice::join`] took this voice in: the toy is not at rest.
+    pub is_playing: bool,
+}
+
+impl SecondVoice {
+    /// Just over the 1.05 an onset needs to count: a soft hit starts on the beat,
+    /// without a strong one's extra punch.
+    const PLAIN_ONSET: f32 = 1.051;
+
+    pub fn new() -> Self {
+        Self {
+            gate: Gate::new(),
+            envelope: EnvelopeProcessor::new(),
+            late_kick: LateKick::default(),
+            is_raised: false,
+            is_lowered: false,
+            is_over: false,
+            is_beat: false,
+            level: 0.0,
+            is_first_open: false,
+            own_energy: 0.0,
+            own_onset: 0.0,
+            is_playing: false,
+        }
+    }
+
+    /// The gate lets a moment through that only the slider hears.
+    pub fn gate_open(&self) -> bool {
+        self.is_over && self.is_raised
+    }
+
+    /// With the slider down, the preset's own gate.
+    pub fn preset_gate_open(&self) -> bool {
+        self.is_over && self.is_lowered
+    }
+
+    /// With the slider down, the beat in the preset's own pulse.
+    pub fn preset_beat(&self) -> bool {
+        self.is_beat && self.is_lowered
+    }
+
+    /// With the slider down, the level of the preset's own pulse.
+    pub fn preset_level(&self) -> f32 {
+        if self.is_lowered {
+            self.level
+        } else {
+            0.0
+        }
+    }
+
+    /// First in a frame: the slider over the preset's own volume ([`input_sensitivity`]).
+    pub fn set_sensitivity(&mut self, sensitivity: f32) {
+        self.is_raised = sensitivity > 1.0;
+        self.is_lowered = sensitivity < 1.0;
+    }
+
+    /// One capture window, through the gate the first voice uses.
+    pub fn hear(
+        &mut self,
+        heard: f32,
+        at_preset: f32,
+        manual_threshold: f32,
+        auto_gate_amount: f32,
+        smoothing: f32,
+    ) {
+        self.is_over = self.gate.process(
+            heard.max(at_preset),
+            at_preset,
+            manual_threshold,
+            auto_gate_amount,
+            smoothing,
+        );
+    }
+
+    /// This voice's frame, before the first voice's. `heard` is the gate's input at the
+    /// slider, `at_preset` the same moment at the preset's own volume, `line` the first
+    /// voice's threshold, and `drive` runs an envelope with the settings of the first
+    /// voice: gate open, energy, onset, onset strength.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        now_ms: f32,
+        heard: f32,
+        at_preset: f32,
+        line: f32,
+        strength_volume: f32,
+        is_onset: bool,
+        onset_strength: f32,
+        onset_already_played: bool,
+        drive: impl FnOnce(&mut EnvelopeProcessor, bool, f32, bool, f32) -> f32,
+    ) {
+        let is_open = self.is_over && (self.is_raised || self.is_lowered);
+        self.is_beat = is_onset && is_open;
+        let (moment, onset) = if self.is_raised {
+            (heard.min(line), Self::PLAIN_ONSET)
+        } else {
+            (at_preset, onset_strength)
+        };
+        let energy = (moment * strength_volume).clamp(0.0, 1.0);
+        self.level = drive(&mut self.envelope, is_open, energy, self.is_beat, onset);
+        if !self.is_lowered {
+            self.late_kick = LateKick::default();
+            return;
+        }
+        if onset_already_played {
+            self.late_kick.arrive(now_ms);
+        }
+        let is_start = self.envelope.triggered_at(now_ms);
+        if is_start {
+            self.own_energy = energy;
+            self.own_onset = if self.is_beat { onset_strength } else { 0.0 };
+        }
+        self.late_kick.follow(now_ms, is_start, self.level);
+    }
+
+    /// With the slider down, the toy's own gate `is_open` only now, on a kick the preset
+    /// has started. The first voice then plays that pulse, late: it starts with
+    /// `own_energy` and `own_onset`.
+    pub fn starts_late(&self, now_ms: f32, is_open: bool) -> bool {
+        is_open && !self.is_first_open && self.late_kick.is_running(now_ms)
+    }
+
+    /// The first voice's ATTACK this frame ([`LateKick::attack_ms`]).
+    pub fn attack_ms(&self, now_ms: f32, attack_ms: f32) -> f32 {
+        self.late_kick.attack_ms(now_ms, attack_ms)
+    }
+
+    /// How much later than the preset's own pulse the toy's is at full
+    /// ([`LateKick::peak_late_ms`]).
+    pub fn peak_late_ms(&self, attack_ms: f32) -> f32 {
+        self.late_kick.peak_late_ms(attack_ms)
+    }
+
+    /// A beat the preset played ahead of time is played for the toy only when its own
+    /// gate let it through then.
+    pub fn is_played_ahead(&self, onset_already_played: bool) -> bool {
+        onset_already_played && (!self.is_lowered || self.late_kick.has_played())
+    }
+
+    /// This frame's beat starts a pulse at the preset's own volume; `is_first`: one of the
+    /// first voice.
+    pub fn starts_preset_pulse(&self, now_ms: f32, is_first: bool) -> bool {
+        if self.is_lowered {
+            self.is_beat && self.level > 0.0 && self.envelope.triggered_at(now_ms)
+        } else {
+            is_first
+        }
+    }
+
+    /// The level the toy follows, from the first voice at `first_level` with its gate
+    /// `is_open`. Slider up: the stronger voice; the micro-rest inside a held sound rests
+    /// both. Slider down: [`LateKick`].
+    pub fn join(
+        &mut self,
+        now_ms: f32,
+        first: &EnvelopeProcessor,
+        first_level: f32,
+        is_open: bool,
+    ) -> f32 {
+        self.is_first_open = is_open;
+        let is_resting = first.state == EnvelopeState::Sustain && first.silence_event;
+        self.is_playing = !self.is_lowered && self.level > 0.0 && !is_resting;
+        if self.is_lowered {
+            let fired = first.triggered_at(now_ms);
+            return self.late_kick.play(now_ms, fired, is_open, first_level);
+        }
+        if self.is_playing {
+            first_level.max(self.level)
+        } else {
+            first_level
+        }
+    }
+}
+
 // ==========================================================================
 // Tests
 // ==========================================================================
@@ -2032,6 +2450,591 @@ pub fn map_output(shaped: f32, min_vibe: f32, max_vibe: f32, gain: f32, is_silen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- INPUT VOLUME: sensitivity, never strength ---
+
+    const TRIGGER_MODES: [TriggerMode; 3] = [
+        TriggerMode::Dynamic,
+        TriggerMode::Binary,
+        TriggerMode::Hybrid,
+    ];
+    const LINE: f32 = 0.25;
+
+    /// The desktop's normalize_capture_energy (gui.rs).
+    fn normalized(capture: f32) -> f32 {
+        (capture * 6.0).clamp(0.0, 1.0).powf(0.65)
+    }
+
+    fn capture_for(level: f32) -> f32 {
+        level.powf(1.0 / 0.65) / 6.0
+    }
+
+    /// 120 BPM, 150 ms hits whose gate input is `hit` at the preset's own volume,
+    /// over a near-silent bed.
+    fn kicks(hit: f32) -> impl Fn(f32) -> f32 {
+        move |ms| if ms % 500.0 < 150.0 { hit } else { 0.02 }
+    }
+
+    /// 120 BPM as the capture sees it: the first 50 ms window holds only part of the
+    /// kick's attack, another part on every beat, and every fourth beat is a quiet hit.
+    fn rising_kicks(ms: f32) -> f32 {
+        let beat = (ms / 500.0) as usize;
+        let hit = if beat % 4 == 3 { 0.15 } else { 0.40 };
+        match ms % 500.0 {
+            now if now < 50.0 => [0.05f32, 0.12, 0.19, 0.24, 0.30, 0.36][beat % 6].min(hit),
+            now if now < 150.0 => hit,
+            _ => 0.02,
+        }
+    }
+
+    /// One part of a kick in one window, all of it in the next, then the bed: the
+    /// shortest a capture can see.
+    fn short_kicks(ms: f32) -> f32 {
+        let beat = (ms / 500.0) as usize;
+        match ms % 500.0 {
+            now if now < 50.0 => [0.05, 0.20, 0.27, 0.33, 0.40, 0.55][beat % 6],
+            now if now < 100.0 => [0.40, 0.60, 0.90, 0.30, 0.75][beat % 5],
+            _ => 0.02,
+        }
+    }
+
+    /// The settings a song plays with. With `onset` the beat detector finds one that
+    /// strong at the start of every beat, and with `ahead` it predicts it that many frames
+    /// before.
+    #[derive(Clone, Copy, Debug)]
+    struct Feel {
+        mode: TriggerMode,
+        attack_ms: f32,
+        sustain: f32,
+        onset: f32,
+        ahead: usize,
+        climax: bool,
+    }
+
+    /// Of the output's 0..1: no toy has steps this fine.
+    const SAME: f32 = 0.005;
+
+    fn plain(mode: TriggerMode) -> Feel {
+        Feel {
+            mode,
+            attack_ms: 20.0,
+            sustain: 0.5,
+            onset: 0.0,
+            ahead: 0,
+            climax: false,
+        }
+    }
+
+    fn drive(
+        env: &mut EnvelopeProcessor,
+        open: bool,
+        energy: f32,
+        onset: f32,
+        now: f32,
+        feel: Feel,
+        is_played: bool,
+    ) -> f32 {
+        env.drive_with_onset_status(
+            open,
+            energy,
+            onset > 0.0,
+            onset,
+            now,
+            feel.mode,
+            LINE,
+            0.15,
+            1.2,
+            0.82,
+            0.58,
+            feel.attack_ms,
+            375.0,
+            feel.sustain,
+            120.0,
+            0.7,
+            1.8,
+            1.3,
+            120.0,
+            is_played,
+        )
+    }
+
+    const FRAMES: usize = 750;
+
+    /// `song`, the level at the preset's own volume, through the fork, both gates and
+    /// both voices with the slider at `volume`: what the toy gets, 60 times a second.
+    fn play(feel: Feel, volume: f32, strength_volume: f32, song: impl Fn(f32) -> f32) -> Vec<f32> {
+        let (mut gate, mut env) = (Gate::new(), EnvelopeProcessor::new());
+        let mut second = SecondVoice::new();
+        let mut climax = ClimaxEngine::new();
+        let sensitivity = input_sensitivity(volume, strength_volume);
+        let mut is_played = false;
+        (0..FRAMES)
+            .map(|i| {
+                // As in gui.rs.
+                let now = i as f32 * 1000.0 / 60.0;
+                let capture = capture_for(song(now));
+                let own = normalized(capture);
+                let heard = if volume == strength_volume {
+                    own
+                } else {
+                    normalized(capture * sensitivity)
+                };
+                let input = fork_input(own, heard, strength_volume);
+                let open = gate.process(input.gate.min(own), own, LINE, 0.0, 0.0);
+                second.set_sensitivity(sensitivity);
+                second.hear(input.gate, own, LINE, 0.0, 0.0);
+                let is_beat = feel.onset > 0.0 && i % 30 == 0;
+                let is_predicted = feel.ahead > 0
+                    && i % 30 == 30 - feel.ahead
+                    && (open || second.preset_gate_open());
+                let was_played = is_beat && is_played;
+                let is_onset = is_beat && !was_played || is_predicted;
+                let strength = if is_predicted { 1.2 } else { feel.onset };
+                second.step(
+                    now,
+                    input.gate,
+                    own,
+                    LINE,
+                    strength_volume,
+                    is_onset,
+                    strength,
+                    was_played,
+                    |env, open, energy, is_onset, strength| {
+                        let onset = if is_onset { strength } else { 0.0 };
+                        drive(env, open, energy, onset, now, feel, was_played)
+                    },
+                );
+                let is_late = second.starts_late(now, open);
+                let late = Feel {
+                    attack_ms: second.attack_ms(now, feel.attack_ms),
+                    ..feel
+                };
+                let (energy, onset) = match (is_late, is_onset) {
+                    (true, _) => (second.own_energy, second.own_onset),
+                    (false, true) => (input.energy, strength),
+                    (false, false) => (input.energy, 0.0),
+                };
+                let played = second.is_played_ahead(was_played);
+                let first = drive(&mut env, open, energy, onset, now, late, played);
+                if is_predicted {
+                    let starts = first > 0.0 && env.triggered_at(now);
+                    is_played = second.starts_preset_pulse(now, starts);
+                } else if is_beat {
+                    is_played = false;
+                }
+                let voice = second.join(now, &env, first, open);
+                if !feel.climax {
+                    return voice;
+                }
+                // Without the swells that move on their own.
+                climax.process_with_unheard_pulse(
+                    voice,
+                    input.energy,
+                    open || second.preset_gate_open(),
+                    is_onset && open || second.preset_beat(),
+                    strength,
+                    now,
+                    true,
+                    0.0,
+                    90_000.0,
+                    0.18,
+                    0.35,
+                    0.5,
+                    0.0,
+                    ClimaxPattern::Wave,
+                    voice.max(second.preset_level()),
+                    open,
+                    second.peak_late_ms(feel.attack_ms),
+                )
+            })
+            .collect()
+    }
+
+    fn peak(output: &[f32]) -> f32 {
+        output.iter().copied().fold(0.0, f32::max)
+    }
+
+    /// The strongest moment of every 500 ms beat.
+    fn beats(output: &[f32]) -> Vec<f32> {
+        output.chunks(30).map(peak).collect()
+    }
+
+    fn hits(output: &[f32]) -> usize {
+        beats(output).iter().filter(|&&beat| beat > 0.0).count()
+    }
+
+    #[test]
+    fn input_volume_forks_the_way_the_android_engine_does() {
+        // The same tables as EnvelopeProcessorTest.kt.
+        for (at_preset, gate, heard, energy) in [
+            (0.40, 0.55, 1.000, 0.760), // louder in the trigger, the same in the motor
+            (0.40, 0.30, 0.570, 0.760),
+            (0.10, 0.35, 0.665, 0.190),
+            (0.70, 0.70, 1.000, 1.000),
+            (0.40, 0.00, 0.000, 0.000), // volume 0 is silence
+        ] {
+            let input = fork_input(at_preset, gate, 1.9);
+            assert_eq!(input.gate, gate);
+            assert!((input.heard - heard).abs() < 1e-5, "{input:?}");
+            assert!((input.energy - energy).abs() < 1e-5, "{input:?}");
+        }
+        for (volume, strength, ratio) in [
+            (1.9, 1.9, 1.0),
+            (0.0, 1.9, 0.0),
+            (3.8, 1.9, 2.0),
+            (1.9, 0.1, 3.8),
+            (6.0, 9.0, 2.0),
+            (f32::NAN, 1.9, 0.0),
+            (1.9, f32::NAN, 1.0),
+        ] {
+            assert!((input_sensitivity(volume, strength) - ratio).abs() < 1e-5);
+        }
+        // A kick the lowered slider hears late. One frame: the preset's own pulse and
+        // whether it fires, the slider's, its gate, what the toy gets.
+        let mut kick = LateKick::default();
+        for (now, own, own_fires, slider, fires, is_open, toy) in [
+            (0.0, 0.40, true, 0.00, false, false, 0.00),
+            (50.0, 0.35, false, 0.70, true, true, 0.40), // the same kick, a window later: no louder than the preset got
+            (66.0, 0.50, false, 0.65, false, true, 0.50), // it swells with the preset's pulse
+            (82.0, 0.42, false, 0.60, false, true, 0.50), // and does not fall before its own time
+            (98.0, 0.38, false, 0.45, false, true, 0.45),
+            (114.0, 0.60, false, 0.45, false, true, 0.60), // a slow attack goes as far up as the preset's
+            (130.0, 0.55, false, 0.30, false, false, 0.40), // the gate closed: it fades from there
+            (500.0, 0.10, true, 0.00, false, false, 0.00), // a kick only the preset hears
+            (550.0, 0.20, false, 0.90, true, true, 0.20),  // heard a window later: its own limit
+            (621.0, 0.05, false, 0.70, true, true, 0.70), // a louder moment in a sound the preset holds
+        ] {
+            kick.follow(now, own_fires, own);
+            let got = kick.play(now, fires, is_open, slider);
+            assert!((got - toy).abs() < 1e-6, "at {now}: {got}");
+        }
+        // The slow attack of a late kick ends together with the preset's.
+        let mut kick = LateKick::default();
+        kick.follow(0.0, true, 0.0);
+        kick.follow(50.0, false, 0.40);
+        kick.play(50.0, true, true, 0.0);
+        assert_eq!(kick.attack_ms(66.0, 80.0), 30.0, "50 of its 80 ms are over");
+        assert_eq!(
+            kick.attack_ms(66.0, 20.0),
+            16.0,
+            "nothing left of a quick one"
+        );
+        assert_eq!(
+            kick.attack_ms(130.0, 80.0),
+            80.0,
+            "the next kick has all of it"
+        );
+        kick.follow(500.0, true, 0.0);
+        kick.play(500.0, true, true, 0.0);
+        assert_eq!(kick.attack_ms(516.0, 80.0), 80.0, "heard at once");
+
+        // The preset played a beat ahead of time. It is still the same kick a window after it came.
+        let mut kick = LateKick::default();
+        kick.follow(0.0, true, 0.25);
+        assert!(!kick.has_played(), "only the preset has");
+        kick.arrive(95.0);
+        kick.follow(160.0, false, 0.20);
+        assert_eq!(kick.play(160.0, true, true, 0.55), 0.25);
+        assert!(kick.has_played(), "now the toy has too");
+        for (attack_ms, late_ms) in [(20.0, 160.0), (80.0, 80.0), (200.0, 0.0)] {
+            assert_eq!(kick.peak_late_ms(attack_ms), late_ms);
+        }
+        kick.follow(500.0, true, 0.25);
+        kick.follow(660.0, false, 0.20);
+        let another = kick.play(660.0, true, true, 0.55);
+        assert_eq!(another, 0.55, "no beat came: another hit");
+        assert_eq!(kick.peak_late_ms(20.0), 0.0, "on its own time");
+    }
+
+    #[test]
+    fn at_the_presets_own_volume_nothing_changed() {
+        for volume in [0.8f32, 1.0, 1.35, 1.9, 2.15, 2.8] {
+            for capture in [0.0f32, 0.001, 0.02, 0.09, 0.16, 3.0] {
+                let level = normalized(capture);
+                let input = fork_input(level, level, volume);
+                assert_eq!(input.gate, level);
+                assert_eq!(input.heard, (level * volume).clamp(0.0, 1.0));
+                assert_eq!(input.energy, (level * volume).clamp(0.0, 1.0));
+            }
+            for mode in TRIGGER_MODES {
+                // One gate and one envelope: the engine as it was before the fork.
+                let (mut gate, mut env) = (Gate::new(), EnvelopeProcessor::new());
+                let before: Vec<f32> = (0..FRAMES)
+                    .map(|i| {
+                        let now = i as f32 * 1000.0 / 60.0;
+                        let level = normalized(capture_for(rising_kicks(now)));
+                        let open = gate.process(level, level, LINE, 0.0, 0.0);
+                        let energy = (level * volume).clamp(0.0, 1.0);
+                        drive(&mut env, open, energy, 0.0, now, plain(mode), false)
+                    })
+                    .collect();
+                let now = play(plain(mode), volume, volume, rising_kicks);
+                assert_eq!(now, before, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn input_volume_moves_when_the_toy_fires_never_how_hard() {
+        for mode in TRIGGER_MODES {
+            let own = play(plain(mode), 1.9, 1.9, kicks(0.40));
+            assert_eq!(hits(&own), 25, "{mode:?}");
+            assert!(
+                (0.10..0.95).contains(&peak(&own)),
+                "{mode:?}: {}",
+                peak(&own)
+            );
+            for volume in [1.3, 3.0, 5.0] {
+                assert_eq!(
+                    play(plain(mode), volume, 1.9, kicks(0.40)),
+                    own,
+                    "{mode:?} at {volume} feels the same, frame for frame"
+                );
+            }
+            // Turned down far enough the hits are gone, not softer. 0 is silence.
+            for volume in [0.6, 0.0] {
+                let off = play(plain(mode), volume, 1.9, kicks(0.40));
+                assert_eq!(peak(&off), 0.0, "{mode:?} at {volume}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_hit_caught_by_input_volume_lands_like_one_at_the_line() {
+        for mode in TRIGGER_MODES {
+            assert_eq!(peak(&play(plain(mode), 1.9, 1.9, kicks(0.15))), 0.0);
+            let caught = play(plain(mode), 4.5, 1.9, kicks(0.15));
+            assert!(
+                hits(&caught) == 25 && peak(&caught) > 0.03,
+                "{mode:?}: {}, {}",
+                hits(&caught),
+                peak(&caught)
+            );
+            assert_eq!(
+                play(plain(mode), 5.0, 1.9, kicks(0.15)),
+                caught,
+                "{mode:?}: more is not harder"
+            );
+            let at_the_line = peak(&play(plain(mode), 1.9, 1.9, kicks(LINE + 0.01)));
+            assert!(peak(&caught) <= at_the_line + 0.02, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_kick_that_is_still_rising_lands_as_hard_as_at_the_presets_own_volume() {
+        for mode in TRIGGER_MODES {
+            let own = play(plain(mode), 1.9, 1.9, rising_kicks);
+            let at_the_line = peak(&play(plain(mode), 1.9, 1.9, kicks(LINE + 0.01)));
+            for volume in [2.2, 3.0, 5.0] {
+                let up = play(plain(mode), volume, 1.9, rising_kicks);
+                assert!(
+                    up.iter().zip(&own).all(|(now, before)| now >= before),
+                    "{mode:?} at {volume}: nothing the preset plays gets softer"
+                );
+                for (now, before) in beats(&up).iter().zip(beats(&own)) {
+                    assert!(
+                        *now <= before.max(at_the_line) + 0.02,
+                        "{mode:?} at {volume}: {before} to {now}"
+                    );
+                }
+            }
+            assert_eq!(
+                hits(&play(plain(mode), 5.0, 1.9, rising_kicks)),
+                25,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn turned_down_a_kick_that_is_still_rising_is_dropped_or_lands_as_hard() {
+        for mode in TRIGGER_MODES {
+            for onset in [0.0, 1.3] {
+                let check = |attack_ms: f32, song: fn(f32) -> f32| {
+                    let feel = Feel {
+                        attack_ms,
+                        onset,
+                        ..plain(mode)
+                    };
+                    let own = play(feel, 1.9, 1.9, song);
+                    let mut left = vec![hits(&own)];
+                    for volume in [1.5, 1.2, 0.95] {
+                        let down = play(feel, volume, 1.9, song);
+                        for (now, before) in beats(&down).iter().zip(beats(&own)) {
+                            assert!(
+                                *now == 0.0 || (now - before).abs() <= 0.001,
+                                "{feel:?} at {volume}: {before} to {now}"
+                            );
+                        }
+                        left.push(hits(&down));
+                    }
+                    left
+                };
+                for attack_ms in [20.0, 80.0, 200.0] {
+                    check(attack_ms, rising_kicks);
+                }
+                let left = check(20.0, short_kicks);
+                assert!(left.is_sorted_by(|a, b| a >= b), "{mode:?}: {left:?}");
+                assert!(left[3] > 0 && left[3] < left[0], "{mode:?}: {left:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_climax_on_a_late_kick_gets_the_boost_the_preset_gives_it() {
+        for mode in TRIGGER_MODES {
+            for attack_ms in [20.0, 80.0] {
+                let feel = Feel {
+                    attack_ms,
+                    onset: 1.3,
+                    climax: true,
+                    ..plain(mode)
+                };
+                let own = play(feel, 1.9, 1.9, rising_kicks);
+                if attack_ms < 50.0 {
+                    let dry = Feel {
+                        climax: false,
+                        ..feel
+                    };
+                    let dry = play(dry, 1.9, 1.9, rising_kicks);
+                    assert!(peak(&own) > peak(&dry) + 0.08, "{mode:?}: there is a boost");
+                }
+                for volume in [1.5, 1.2] {
+                    let down = play(feel, volume, 1.9, rising_kicks);
+                    assert!(hits(&down) > 0, "{mode:?} at {volume}");
+                    for (now, before) in beats(&down).iter().zip(beats(&own)) {
+                        assert!(
+                            *now == 0.0 || (now - before).abs() <= SAME,
+                            "{feel:?} at {volume}: {before} to {now}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turned_down_a_beat_the_preset_plays_ahead_of_time_is_no_harder() {
+        // Dense music: between the kicks it is over the line at the preset's own volume
+        // and under it at 0.9. With a locked tempo the preset plays each kick early, as
+        // softly as the music is then.
+        let dense = |ms: f32| if ms % 500.0 < 150.0 { 0.60 } else { 0.30 };
+        let ahead = 3; // 50 ms, as early as a beat is played before it comes
+        for mode in TRIGGER_MODES {
+            for (attack_ms, climax) in [(20.0, false), (80.0, false), (20.0, true), (80.0, true)] {
+                let feel = Feel {
+                    attack_ms,
+                    sustain: 0.2,
+                    onset: 1.6,
+                    ahead,
+                    climax,
+                    ..plain(mode)
+                };
+                let own = play(feel, 1.9, 1.9, dense);
+                let low = play(feel, 0.9, 1.9, dense);
+                for beat in 1..24 {
+                    // From where the preset plays it until the kick is over.
+                    let (from, to) = (30 * beat - ahead, 30 * beat + 9);
+                    let top = |output: &[f32]| {
+                        let peak = peak(&output[from..to]);
+                        from + output[from..to].iter().rposition(|&v| v == peak).unwrap()
+                    };
+                    let (first, late) = (top(&own), top(&low));
+                    let (before, now) = (own[first], low[late]);
+                    assert!(
+                        (now - before).abs() <= SAME,
+                        "{feel:?}, beat {beat}: {before} to {now}"
+                    );
+                    assert!(
+                        low[30 * beat - 1] < own[30 * beat - 1],
+                        "{feel:?}, beat {beat}: the toy waits until it hears the kick"
+                    );
+                    if climax {
+                        continue; // Its boost fades by the clock.
+                    }
+                    for i in 0..to - late {
+                        // An attack of 80 ms ends between two frames.
+                        let (before, now) = (own[first + i], low[late + i]);
+                        assert!(
+                            (now - before).abs() <= 0.02,
+                            "{feel:?}, beat {beat}, frame {i} from its top: {before} to {now}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turned_down_a_sound_that_never_leaves_the_line_is_hits_again_each_as_hard_as_its_moment() {
+        for mode in TRIGGER_MODES {
+            let wall = play(plain(mode), 0.9, 1.9, |ms| {
+                if ms % 500.0 < 150.0 {
+                    0.70
+                } else {
+                    0.30
+                }
+            });
+            let alone = play(plain(mode), 1.9, 1.9, kicks(0.70));
+            // The very first kick opens both gates at once; from the second on only the
+            // slider hears one.
+            for (now, own) in beats(&wall).iter().zip(beats(&alone)) {
+                assert!((now - own).abs() <= 0.02, "{mode:?}: {own} to {now}");
+            }
+            assert!(
+                wall.chunks(30).skip(1).all(|beat| beat[29] < 0.05),
+                "{mode:?}: rests between the kicks"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_gate_learns_from_the_music_so_input_volume_cannot_drag_the_line_along() {
+        // Loud and quiet hits taking turns, 20 s, Auto-Sense at 50 %.
+        let run = |volume: f32| {
+            let mut gate = Gate::new();
+            let (mut was_open, mut loud, mut quiet) = (false, 0, 0);
+            for i in 0..1200 {
+                let now = i as f32 * 1000.0 / 60.0;
+                let is_loud = now % 1000.0 < 500.0;
+                let hit = if is_loud { 0.60 } else { 0.30 };
+                let capture = capture_for(if now % 500.0 < 300.0 { hit } else { 0.02 });
+                let heard = normalized(capture * input_sensitivity(volume, 1.9));
+                let open = gate.process(heard, normalized(capture), LINE, 0.5, 0.0);
+                if now >= 10_000.0 && open && !was_open {
+                    if is_loud {
+                        loud += 1;
+                    } else {
+                        quiet += 1;
+                    }
+                }
+                was_open = open;
+            }
+            (gate.effective_threshold(LINE, 0.5), loud, quiet)
+        };
+        let (line, loud, quiet) = run(1.9);
+        assert!((0.38..0.45).contains(&line), "{line}");
+        assert_eq!((loud, quiet), (10, 0));
+        assert_eq!(
+            run(4.5),
+            (line, 10, 10),
+            "up: the same line, and the quiet hits cross it"
+        );
+        assert_eq!(
+            run(0.7),
+            (line, 0, 0),
+            "down: the same line, and nothing does"
+        );
+    }
+
+    #[test]
+    fn the_old_volume_was_an_amplifier_so_these_tests_can_see_one() {
+        for mode in [TriggerMode::Dynamic, TriggerMode::Hybrid] {
+            let own = peak(&play(plain(mode), 1.9, 1.9, kicks(0.40)));
+            let before = peak(&play(plain(mode), 5.0, 5.0, kicks(0.40)));
+            assert!(before > own + 0.05, "{mode:?}: {before} against {own}");
+        }
+    }
 
     #[test]
     fn manual_tempo_requires_real_audio_expires_in_silence_and_can_return_to_auto() {
@@ -2151,14 +3154,14 @@ mod tests {
     #[test]
     fn gate_closed_below_threshold() {
         let mut gate = Gate::new();
-        let open = gate.process(0.1, 0.5, 0.0, 0.0);
+        let open = gate.process(0.1, 0.1, 0.5, 0.0, 0.0);
         assert!(!open, "gate should be closed when energy < threshold");
     }
 
     #[test]
     fn gate_open_above_threshold() {
         let mut gate = Gate::new();
-        let open = gate.process(0.8, 0.5, 0.0, 0.0);
+        let open = gate.process(0.8, 0.8, 0.5, 0.0, 0.0);
         assert!(open, "gate should be open when energy > threshold");
     }
 
@@ -2166,15 +3169,15 @@ mod tests {
     fn gate_hysteresis_prevents_chatter() {
         let mut gate = Gate::new();
         // Open the gate
-        gate.process(0.6, 0.5, 0.0, 0.0);
+        gate.process(0.6, 0.6, 0.5, 0.0, 0.0);
         // Energy drops slightly below threshold — should stay open due to hysteresis
-        let open = gate.process(0.48, 0.5, 0.0, 0.0);
+        let open = gate.process(0.48, 0.48, 0.5, 0.0, 0.0);
         assert!(
             open,
             "hysteresis should keep gate open just below threshold"
         );
         // Energy drops well below — should close
-        let open = gate.process(0.2, 0.5, 0.0, 0.0);
+        let open = gate.process(0.2, 0.2, 0.5, 0.0, 0.0);
         assert!(!open, "gate should close when energy drops significantly");
     }
 
@@ -2626,7 +3629,7 @@ mod tests {
     fn identical_captured_silence_closes_a_smoothed_gate_without_duplicate_ui_ticks() {
         let shared = SharedSpectralData::new();
         let mut gate = Gate::new();
-        assert!(gate.process(0.8, 0.1, 0.0, 0.9));
+        assert!(gate.process(0.8, 0.8, 0.1, 0.0, 0.9));
         let mut seen = shared.load_frame().sequence;
         let mut processed = 0;
         let mut open = true;
@@ -2639,7 +3642,7 @@ mod tests {
                     processed += 1;
                     let energy =
                         SpectralAnalyzer::extract_energy(&frame.data, FrequencyMode::Full, 0.0);
-                    open = gate.process(energy, 0.1, 0.0, 0.9);
+                    open = gate.process(energy, energy, 0.1, 0.0, 0.9);
                 }
             }
         }

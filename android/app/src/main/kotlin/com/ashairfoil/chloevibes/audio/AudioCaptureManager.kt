@@ -59,6 +59,11 @@ class ProcessingState {
     var beatDetector = BeatDetector()
     val climaxEngine = ClimaxEngine()
 
+    /** INPUT VOLUME is sensitivity only ([ForkedInput]): up, what it adds; down, the preset, unheard. */
+    val secondVoice = SecondVoice()
+    /** The gate of what crosses at the preset's own volume too; [lastGateOpen] shows either voice's. */
+    var ownGateOpen: Boolean = false
+
     @Volatile var lastSpectralData = SpectralData()
     @Volatile var prevSpectralData: SpectralData? = null
     @Volatile var lastEnergy: Float = 0f
@@ -81,6 +86,7 @@ class ProcessingState {
  */
 data class ProcessingParams(
     // Bass-drum boom defaults (~125 BPM): kick lock, long natural decay, low floor.
+    /** INPUT VOLUME: how hot the trigger's input runs. Sensitivity, never strength. */
     val mainVolume: Float = 1.90f,
     val frequencyMode: FrequencyMode = FrequencyMode.LowPass,
     val targetFrequency: Float = 120f,
@@ -111,7 +117,9 @@ data class ProcessingParams(
     val climaxTeaseDrop: Float = 0.35f,
     val climaxSurgeBoost: Float = 0.5f,
     val climaxPulseDepth: Float = 0.18f,
-    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave
+    val climaxPattern: ClimaxPattern = ClimaxPattern.Wave,
+    /** The volume the strength is measured at: the preset's own. The slider never moves it ([forkInput]). */
+    val strengthVolume: Float = mainVolume
 )
 
 // ---------------------------------------------------------------------------
@@ -184,6 +192,9 @@ class AudioCaptureManager(private val context: Context) {
     var mainVolume: Float
         get() = paramsRef.get().mainVolume
         set(v) { paramsRef.updateAndGet { it.copy(mainVolume = v) } }
+    var strengthVolume: Float
+        get() = paramsRef.get().strengthVolume
+        set(v) { paramsRef.updateAndGet { it.copy(strengthVolume = v) } }
     var frequencyMode: FrequencyMode
         get() = paramsRef.get().frequencyMode
         set(v) { paramsRef.updateAndGet { it.copy(frequencyMode = v) } }
@@ -386,6 +397,8 @@ class AudioCaptureManager(private val context: Context) {
             captureCadence.clear()
         }
         state.envelope.reset()
+        state.secondVoice.reset()
+        state.ownGateOpen = false
         state.beatDetector = BeatDetector()
         state.gate = Gate()
         state.analyzer = SpectralAnalyzer(48000f)
@@ -939,6 +952,7 @@ class AudioCaptureManager(private val context: Context) {
             if (freshCapture) visualizerRestartFailures = 0
             if (missingCapture && !captureWasMissing) {
                 state.gate = Gate()
+                state.secondVoice.reset()
                 state.beatDetector = BeatDetector()
                 state.analyzer = SpectralAnalyzer(48000f)
             }
@@ -1005,7 +1019,15 @@ class AudioCaptureManager(private val context: Context) {
                 mode = params.frequencyMode,
                 targetFreq = params.targetFrequency
             )
-            val energy = sanitizeUnit(gateEnergy * params.mainVolume)
+            // INPUT VOLUME forks here: the gate hears the slider, the strength the same
+            // moment at the preset's own volume. It sits behind the headroom tracker,
+            // which would otherwise level the slider away again.
+            val input = forkInput(
+                atPreset = gateEnergy,
+                gate = heardGateEnergy(gateEnergy, params.mainVolume, params.strengthVolume),
+                strengthVolume = params.strengthVolume
+            )
+            val energy = input.energy
 
             if (freshCapture) {
                 state.prevSpectralData = state.lastSpectralData
@@ -1026,29 +1048,33 @@ class AudioCaptureManager(private val context: Context) {
             }
             state.lastEnergy = energy
 
-            // Step 3: Gate (uses adaptive-headroom gateEnergy so loud masters
-            // never pin 99% of the Threshold slider at 1.0, and volume does not defeat it)
+            // Step 3: Gate (adaptive-headroom energy, so loud masters never pin 99% of the
+            // Threshold slider at 1.0). Opens on what crosses at the slider and at the preset's
+            // own volume; what only a raised INPUT VOLUME lets in belongs to the second voice.
+            val ownInput = minOf(input.gate, gateEnergy)
             val thresholdHardClosed = params.gateThreshold >= 0.999f
             val gateOpen = when {
                 thresholdHardClosed -> {
                     state.gate.process(
-                        gateEnergy, params.gateThreshold, params.autoGateAmount, params.gateSmoothing
+                        ownInput, params.gateThreshold, params.autoGateAmount, params.gateSmoothing, gateEnergy
                     )
                     false
                 }
                 missingCapture -> false
                 freshCapture -> state.gate.process(
-                    gateEnergy, params.gateThreshold, params.autoGateAmount, params.gateSmoothing
+                    ownInput, params.gateThreshold, params.autoGateAmount, params.gateSmoothing, gateEnergy
                 )
-                else -> state.lastGateOpen
+                else -> state.ownGateOpen
             }
-            if (thresholdHardClosed && state.envelope.state != EnvelopeState.Idle) {
-                state.envelope.reset()
+            state.secondVoice.listen(params, freshCapture, missingCapture, input.gate, gateEnergy)
+            if (thresholdHardClosed) {
+                if (state.envelope.state != EnvelopeState.Idle) state.envelope.reset()
+                state.secondVoice.rest()
             }
             val effectiveThreshold = state.gate.effectiveThreshold(
                 params.gateThreshold, params.autoGateAmount
             )
-            state.lastGateOpen = gateOpen
+            state.ownGateOpen = gateOpen
 
             // Step 4: Beat detection
             state.beatDetector.setManualTempo(manualTempoBpm.takeIf { it > 0f })
@@ -1065,11 +1091,12 @@ class AudioCaptureManager(private val context: Context) {
             // Predictive onset: takePrefire injects strength floor + one-shot
             // latch (mirrors Rust BeatDetector::take_prefire). Confidence
             // decays without onsets so stale locks cannot ghost-fire.
+            // With INPUT VOLUME down the preset's own gate asks for it too.
             val onsetAlreadyPlayed = detectedOnset && state.beatDetector.isPrefiredOnset(currentTimeMs)
             var isOnset = detectedOnset && !onsetAlreadyPlayed
             var onsetStr = onsetStrength
             var syntheticPrefire = false
-            if (!detectedOnset && gateOpen && !missingCapture) {
+            if (!detectedOnset && (gateOpen || state.secondVoice.presetGateOpen) && !missingCapture) {
                 val preStr = state.beatDetector.takePrefire(currentTimeMs)
                 if (preStr != null) {
                     isOnset = true
@@ -1080,16 +1107,24 @@ class AudioCaptureManager(private val context: Context) {
 
             // Rust-parity onset pre-gate: single threshold 1.05 (matches envelope
             // drive; kills 1.02–1.05 dead band). Prefire strength is already ≥1.15.
-            if (isOnset && (onsetStr <= 1.05f || energy <= params.gateThreshold * 0.40f)) {
+            // Each voice takes the beats it hears itself. The second one goes first: with INPUT
+            // VOLUME down it is the preset, unheard, and says how a late kick starts.
+            state.secondVoice.step(
+                currentTimeMs, params, input.gate, gateEnergy, effectiveThreshold,
+                isOnset && onsetStr > 1.05f && maxOf(input.heard, energy) > params.gateThreshold * 0.40f,
+                onsetStr, spectralData.spectralCentroid, onsetAlreadyPlayed
+            )
+            val isLateKick = state.secondVoice.startsLate(currentTimeMs, gateOpen)
+            if (isOnset && (onsetStr <= 1.05f || minOf(input.heard, energy) <= params.gateThreshold * 0.40f)) {
                 isOnset = false
             }
 
-            // Step 5: Envelope
+            // Step 5: Envelope. A kick heard late starts as the preset started it.
             val envelopeOutput = state.envelope.drive(
                 gateOpen = gateOpen,
-                energy = energy,
-                isOnset = isOnset,
-                onsetStrength = onsetStr,
+                energy = if (isLateKick) state.secondVoice.ownEnergy else energy,
+                isOnset = isOnset || isLateKick,
+                onsetStrength = if (isLateKick) state.secondVoice.ownOnset else onsetStr,
                 currentTimeMs = currentTimeMs,
                 triggerMode = params.triggerMode,
                 threshold = effectiveThreshold,
@@ -1097,7 +1132,7 @@ class AudioCaptureManager(private val context: Context) {
                 dynamicCurve = params.dynamicCurve,
                 binaryLevel = params.binaryLevel,
                 hybridBlend = params.hybridBlend,
-                attackMs = params.attackMs,
+                attackMs = state.secondVoice.attackMs(currentTimeMs, params.attackMs),
                 decayMs = params.decayMs,
                 sustainLevel = params.sustainLevel,
                 releaseMs = params.releaseMs,
@@ -1105,20 +1140,25 @@ class AudioCaptureManager(private val context: Context) {
                 decayCurve = params.decayCurve,
                 releaseCurve = params.releaseCurve,
                 spectralCentroid = spectralData.spectralCentroid,
-                onsetAlreadyPlayed = onsetAlreadyPlayed
+                onsetAlreadyPlayed = state.secondVoice.isPlayedAhead(onsetAlreadyPlayed)
             )
-            if (syntheticPrefire && isOnset && envelopeOutput > 0f && state.envelope.triggeredAt(currentTimeMs)) {
+            val startsPulse = isOnset && envelopeOutput > 0f && state.envelope.triggeredAt(currentTimeMs)
+            if (syntheticPrefire && state.secondVoice.startsPresetPulse(currentTimeMs, startsPulse)) {
                 state.beatDetector.confirmPrefire(currentTimeMs)
             }
-            state.lastEnvelopeOutput = envelopeOutput
-            state.lastEnvelopeState = state.envelope.state
+            val voiceOutput = state.secondVoice.join(currentTimeMs, state.envelope, envelopeOutput, gateOpen)
+            state.lastGateOpen = gateOpen || state.secondVoice.gateOpen
+            state.lastEnvelopeOutput = voiceOutput
+            state.lastEnvelopeState =
+                if (voiceOutput > envelopeOutput) state.secondVoice.state else state.envelope.state
 
-            // Step 6: Climax engine
+            // Step 6: Climax engine. It builds on the music and the beats at the preset's own volume,
+            // wherever INPUT VOLUME stands.
             val climaxOutput = state.climaxEngine.process(
-                input = envelopeOutput,
+                input = voiceOutput,
                 energy = energy,
-                gateOpen = gateOpen,
-                isOnset = isOnset,
+                gateOpen = gateOpen || state.secondVoice.presetGateOpen,
+                isOnset = isOnset && gateOpen || state.secondVoice.presetBeat,
                 onsetStrength = onsetStr,
                 currentTimeMs = currentTimeMs,
                 enabled = params.climaxEnabled,
@@ -1128,7 +1168,10 @@ class AudioCaptureManager(private val context: Context) {
                 teaseDrop = params.climaxTeaseDrop,
                 surgeBoost = params.climaxSurgeBoost,
                 pulseDepth = params.climaxPulseDepth,
-                pattern = params.climaxPattern
+                pattern = params.climaxPattern,
+                pulse = maxOf(voiceOutput, state.secondVoice.presetLevel),
+                isHeard = gateOpen,
+                peakLateMs = state.secondVoice.peakLateMs(params.attackMs)
             )
             state.lastClimaxPhase = if (params.climaxEnabled) {
                 state.climaxEngine.phaseProgress(currentTimeMs, params.climaxBuildUpMs)
@@ -1141,9 +1184,9 @@ class AudioCaptureManager(private val context: Context) {
             // the motor pumps back to rest; the slew then smooths toward it.
             val isSilent = energy < 0.005f &&
                     !gateOpen &&
-                    state.envelope.state == EnvelopeState.Idle
+                    state.envelope.state == EnvelopeState.Idle && !state.secondVoice.isPlaying
             val silenceClass = missingCapture || isSilent
-                    || state.envelope.silenceEvent
+                    || (state.envelope.silenceEvent && !state.secondVoice.isPlaying)
                     || state.climaxEngine.silenceEvent
             val targetOutput = mapOutput(
                 climaxOutput, params.minVibe, params.maxVibe, params.outputGain, silenceClass
@@ -1206,7 +1249,7 @@ class AudioCaptureManager(private val context: Context) {
                     Log.d("ChloeVibes-DSP", "Audio output: source=$sourceMode kind=$captureKind frame=$frameStatus " +
                         "captureFrames=$diagnosticCaptureFrames captureValues=$diagnosticCaptureValues " +
                         "ageMs=${diagnosticNow - lastSampleTimeMs} rms=${spectralData.rmsPower} " +
-                        "gateE=$gateEnergy thr=${params.gateThreshold} " +
+                        "gateE=${input.gate} thr=${params.gateThreshold} " +
                         "energy=${state.lastEnergy} gate=$gateOpen silence=$silenceClass " +
                         "generated=$finalOutput,$motor2Final dispatches=$diagnosticDispatches " +
                         "ceiling=${params.maxVibe} gain=${params.outputGain}")
@@ -1384,6 +1427,292 @@ private fun sanitizeUnit(value: Float): Float =
 private fun normalizeCaptureEnergy(value: Float): Float {
     val boosted = sanitizeUnit(value * 6f)
     return sanitizeUnit(boosted.toDouble().pow(0.65).toFloat())
+}
+
+// INPUT VOLUME: the trigger's sensitivity, never the strength. Mirror of Rust
+// audio::fork_input; the same table of values is tested on both sides.
+
+/** Strengths a setting may carry. Every preset sits inside (0.80 to 2.80). */
+internal const val MIN_STRENGTH_VOLUME = 0.5f
+internal const val MAX_STRENGTH_VOLUME = 3f
+/** Bass Drum's own volume, the default preset. */
+internal const val DEFAULT_STRENGTH_VOLUME = 1.90f
+
+/**
+ * One frame's input behind the INPUT VOLUME fork. The slider moves what the trigger
+ * hears and nothing else: it is a sensitivity control, never an intensity one. At a
+ * preset's own volume all three are the numbers this engine always used.
+ *
+ * The toy follows the stronger of two voices. The first plays what crosses the THRESHOLD
+ * line at the preset's own volume, on the same frame and as hard as the preset plays it;
+ * with the slider down it waits until the moment crosses there too, and a kick it hears late
+ * still lands as hard ([LateKick]). The second ([SecondVoice]) plays what crosses only because
+ * the slider is up. One voice cannot do both: a kick's first capture window often holds only
+ * part of its attack, and a slider that lets that part cross would start the kick there, with
+ * the strength of a quiet one.
+ */
+internal data class ForkedInput(
+    /** What the gate compares with THRESHOLD: the capture with the slider on it. */
+    val gate: Float,
+    /** [gate] on the scale of [energy], for the onset checks that belong to the trigger. */
+    val heard: Float,
+    /** What becomes strength: the same moment at the preset's own volume. 0 when the slider leaves nothing to hear. */
+    val energy: Float
+)
+
+/** How much hotter (over 1) or cooler than its preset the trigger's input runs. 0 is silence. */
+internal fun inputSensitivity(volume: Float, strengthVolume: Float): Float {
+    val own = if (strengthVolume.isFinite()) strengthVolume else DEFAULT_STRENGTH_VOLUME
+    val slider = if (volume.isFinite()) volume.coerceAtLeast(0f) else 0f
+    return slider / own.coerceIn(MIN_STRENGTH_VOLUME, MAX_STRENGTH_VOLUME)
+}
+
+/** [atPreset] (GateHeadroomTracker's scale, a 0.65 power of the capture) as the gate hears it. */
+internal fun heardGateEnergy(atPreset: Float, volume: Float, strengthVolume: Float): Float =
+    if (volume == strengthVolume) atPreset
+    else (atPreset * inputSensitivity(volume, strengthVolume).pow(0.65f)).coerceIn(0f, 0.985f)
+
+/** Fork one frame. [atPreset] is its level at the preset's own volume, [gate] the same as the trigger hears it. */
+internal fun forkInput(atPreset: Float, gate: Float, strengthVolume: Float): ForkedInput =
+    ForkedInput(
+        gate, sanitizeUnit(gate * strengthVolume), if (gate > 0f) sanitizeUnit(atPreset * strengthVolume) else 0f
+    )
+
+/**
+ * With INPUT VOLUME down the gate hears a kick a capture window or two later than at the
+ * preset's own volume, and at its loudest. It is still the same kick and lands as hard as the
+ * preset plays it: the preset's own voice runs along unheard, and the late hit is that one's
+ * pulse, started later. Stepped every frame while the slider is down. Mirror of Rust audio::LateKick.
+ */
+class LateKick {
+    private var ownMs = Float.NaN
+    private var kickMs = Float.NaN
+    private var ownLevel = 0f
+    private var ownPeak = 0f
+    private var isLate = false
+    private var limit = 0f
+    private var share = 1f
+    private var firedMs = Float.NaN
+    private var lateMs = 0f
+
+    /** The toy has started since the preset's last pulse did. */
+    val hasPlayed: Boolean get() = firedMs >= ownMs
+
+    fun reset() {
+        ownMs = Float.NaN
+        kickMs = Float.NaN
+        firedMs = Float.NaN
+        isLate = false
+        lateMs = 0f
+    }
+
+    /** The preset's own voice this frame, unheard, at [level]; it [fired] a pulse. */
+    fun follow(nowMs: Float, fired: Boolean, level: Float) {
+        if (fired) {
+            ownMs = nowMs
+            kickMs = nowMs
+            ownPeak = 0f
+        }
+        ownLevel = level
+        ownPeak = maxOf(ownPeak, level)
+    }
+
+    /** The beat the preset played ahead of time comes now. */
+    fun arrive(nowMs: Float) {
+        if (!ownMs.isNaN()) kickMs = nowMs
+    }
+
+    /** The preset started this kick a moment ago. */
+    fun isRunning(nowMs: Float): Boolean = nowMs - kickMs <= SAME_KICK_MS
+
+    /**
+     * What the toy gets of the slider's voice at [level]: a late hit follows the preset's pulse up
+     * while the gate [isOpen], never passes its peak, and fades from where it is. A hit in a sound
+     * the preset holds is as strong as its moment.
+     */
+    fun play(nowMs: Float, fired: Boolean, isOpen: Boolean, level: Float): Float {
+        if (fired) {
+            isLate = isRunning(nowMs)
+            limit = 0f
+            share = 1f
+            firedMs = nowMs
+            lateMs = if (isLate) nowMs - ownMs else 0f
+        }
+        if (!isLate) return level
+        limit = maxOf(limit, ownPeak)
+        if (!isOpen) return minOf(level * share, limit)
+        val toy = maxOf(minOf(level, limit), ownLevel)
+        share = if (level > 0f) toy / level else 1f
+        return toy
+    }
+
+    /** What is left of ATTACK for the slider's pulse: a late one is at full together with the preset's, not a second time after it. */
+    fun attackMs(nowMs: Float, attackMs: Float): Float =
+        if (isLate && nowMs - firedMs < attackMs) (attackMs - lateMs).coerceAtLeast(nowMs - firedMs) else attackMs
+
+    /** How much later than the preset's pulse the toy's is at full: its delay, less the ATTACK that caught it up. */
+    fun peakLateMs(attackMs: Float): Float =
+        if (!isLate) 0f else if (attackMs < INSTANT_ATTACK_MS) lateMs else (lateMs - attackMs).coerceAtLeast(0f)
+
+    internal companion object {
+        /** Two capture windows and a frame: system audio is captured 20 times a second. */
+        const val SAME_KICK_MS = 120f
+
+        /** The envelope starts a pulse at full when its ATTACK is shorter than this. */
+        private const val INSTANT_ATTACK_MS = 50f
+    }
+}
+
+/**
+ * The second voice behind INPUT VOLUME: its own gate and envelope. Slider up, it plays what
+ * crosses only there, as soft as a hit right at the line. Slider down, it is the preset, unheard,
+ * with everything the preset does: its gate, the beats it plays ahead of time, what CLIMAX builds
+ * on; [LateKick] holds the toy to it. At the preset's own volume it rests.
+ * Processing thread only. Mirror of Rust audio::SecondVoice.
+ */
+class SecondVoice {
+    private var gate = Gate()
+    private val envelope = EnvelopeProcessor()
+    private val lateKick = LateKick()
+    private var isRaised = false
+    private var isLowered = false
+    private var isOver = false
+    private var isBeat = false
+    private var level = 0f
+    private var isFirstOpen = false
+
+    /** With the slider down, what the preset's own pulse started with: its energy, and its onset or 0 when the gate alone started it. */
+    var ownEnergy: Float = 0f
+        private set
+    var ownOnset: Float = 0f
+        private set
+
+    /** The gate lets a moment through that only the slider hears. */
+    val gateOpen: Boolean get() = isOver && isRaised
+
+    /** With the slider down, the preset's own gate, the beat in its own pulse and that pulse's level. */
+    val presetGateOpen: Boolean get() = isOver && isLowered
+    val presetBeat: Boolean get() = isBeat && isLowered
+    val presetLevel: Float get() = if (isLowered) level else 0f
+
+    /** How much later than the preset's own pulse the toy's is at full ([LateKick.peakLateMs]). */
+    fun peakLateMs(attackMs: Float): Float = lateKick.peakLateMs(attackMs)
+
+    /** The last [join] took this voice in: the toy is not at rest. */
+    var isPlaying: Boolean = false
+        private set
+
+    val state: EnvelopeState get() = envelope.state
+
+    fun reset() {
+        gate = Gate()
+        rest()
+    }
+
+    /** Threshold at 100%: nothing plays. The auto-gate keeps what it learned. */
+    fun rest() {
+        envelope.reset()
+        lateKick.reset()
+        isOver = false
+        isBeat = false
+        level = 0f
+        isFirstOpen = false
+        isPlaying = false
+    }
+
+    /**
+     * First in a frame: this voice's gate. [heard] is the gate's input at the slider and [atPreset]
+     * the same moment at the preset's own volume, which the auto-gate learns from.
+     */
+    fun listen(params: ProcessingParams, fresh: Boolean, missing: Boolean, heard: Float, atPreset: Float) {
+        val sensitivity = inputSensitivity(params.mainVolume, params.strengthVolume)
+        isRaised = sensitivity > 1f
+        isLowered = sensitivity < 1f
+        if (missing) isOver = false
+        else if (fresh) isOver = gate.process(
+            maxOf(heard, atPreset), params.gateThreshold, params.autoGateAmount, params.gateSmoothing, atPreset
+        )
+    }
+
+    /** This voice's frame, after [listen] and with its numbers, before the first voice's; [line] is that one's threshold. */
+    fun step(
+        nowMs: Float,
+        params: ProcessingParams,
+        heard: Float,
+        atPreset: Float,
+        line: Float,
+        isOnset: Boolean,
+        onsetStrength: Float,
+        spectralCentroid: Float,
+        onsetAlreadyPlayed: Boolean
+    ) {
+        val isOpen = isOver && (isRaised || isLowered)
+        val energy = sanitizeUnit((if (isRaised) minOf(heard, line) else atPreset) * params.strengthVolume)
+        isBeat = isOnset && isOpen
+        level = envelope.drive(
+            gateOpen = isOpen,
+            energy = energy,
+            isOnset = isBeat,
+            onsetStrength = if (isRaised) PLAIN_ONSET else onsetStrength,
+            currentTimeMs = nowMs,
+            triggerMode = params.triggerMode,
+            threshold = line,
+            thresholdKnee = params.thresholdKnee,
+            dynamicCurve = params.dynamicCurve,
+            binaryLevel = params.binaryLevel,
+            hybridBlend = params.hybridBlend,
+            attackMs = params.attackMs,
+            decayMs = params.decayMs,
+            sustainLevel = params.sustainLevel,
+            releaseMs = params.releaseMs,
+            attackCurve = params.attackCurve,
+            decayCurve = params.decayCurve,
+            releaseCurve = params.releaseCurve,
+            spectralCentroid = spectralCentroid,
+            onsetAlreadyPlayed = onsetAlreadyPlayed
+        )
+        if (!isLowered) return lateKick.reset()
+        if (onsetAlreadyPlayed) lateKick.arrive(nowMs)
+        val isStart = envelope.triggeredAt(nowMs)
+        if (isStart) {
+            ownEnergy = energy
+            ownOnset = if (isBeat) onsetStrength else 0f
+        }
+        lateKick.follow(nowMs, isStart, level)
+    }
+
+    /**
+     * With the slider down, the toy's own gate [isOpen] only now, on a kick the preset has started. The
+     * first voice then plays that pulse, late: it starts with [ownEnergy] and [ownOnset].
+     */
+    fun startsLate(nowMs: Float, isOpen: Boolean): Boolean = isOpen && !isFirstOpen && lateKick.isRunning(nowMs)
+
+    /** The first voice's ATTACK this frame ([LateKick.attackMs]). */
+    fun attackMs(nowMs: Float, attackMs: Float): Float = lateKick.attackMs(nowMs, attackMs)
+
+    /** A beat the preset played ahead of time is played for the toy only when its own gate let it through then. */
+    fun isPlayedAhead(onsetAlreadyPlayed: Boolean): Boolean = onsetAlreadyPlayed && (!isLowered || lateKick.hasPlayed)
+
+    /** This frame's beat starts a pulse at the preset's own volume; [isFirst]: one of the first voice. */
+    fun startsPresetPulse(nowMs: Float, isFirst: Boolean): Boolean =
+        if (isLowered) isBeat && level > 0f && envelope.triggeredAt(nowMs) else isFirst
+
+    /**
+     * The level the toy follows, from the first voice at [firstLevel] with its gate [isOpen]. Slider up:
+     * the stronger voice; the micro-rest inside a held sound rests both. Slider down: [LateKick].
+     */
+    fun join(nowMs: Float, first: EnvelopeProcessor, firstLevel: Float, isOpen: Boolean): Float {
+        isFirstOpen = isOpen
+        val isResting = first.state == EnvelopeState.Sustain && first.silenceEvent
+        isPlaying = !isLowered && level > 0f && !isResting
+        if (isLowered) return lateKick.play(nowMs, first.triggeredAt(nowMs), isOpen, firstLevel)
+        return if (isPlaying) maxOf(firstLevel, level) else firstLevel
+    }
+
+    private companion object {
+        /** Just over the 1.05 an onset needs to count: a soft hit starts on the beat, without a strong one's extra punch. */
+        const val PLAIN_ONSET = 1.051f
+    }
 }
 
 private fun smoothingAlpha(deltaTimeS: Float, timeMs: Float): Float {

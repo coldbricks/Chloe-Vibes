@@ -150,6 +150,56 @@ class AutoLockSupervisorTest {
     }
 
     @Test
+    fun `a lock fits the same wherever input volume sat, and revert returns it`() {
+        val own = lockFrom(ProcessingParams()).second
+        assertEquals(own.strengthVolume, own.mainVolume)
+        for (moved in listOf(0.6f, 8f)) {
+            val (supervisor, params) = lockFrom(ProcessingParams().copy(mainVolume = moved))
+            assertEquals(own, params, "a lock with the slider at $moved")
+            // Trimming the sensitivity on top of a lock keeps the lock and the way back.
+            val trimmed = supervisor.update(7540f, 0.85f, params.copy(mainVolume = 2.4f))
+            assertTrue(supervisor.isLocked())
+            assertEquals(2.4f, trimmed.mainVolume)
+            assertEquals(moved, supervisor.revert(trimmed).mainVolume)
+        }
+        // 0 is silence, and a lock never wakes a silenced toy.
+        val (supervisor, muted) = lockFrom(ProcessingParams().copy(mainVolume = 0f))
+        assertTrue(supervisor.isLocked())
+        assertEquals(0f, muted.mainVolume)
+    }
+
+    @Test
+    fun `input volume moved during the glide stays where the user put it`() {
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        var params = ProcessingParams().copy(mainVolume = 5f)
+        var t = 1000f
+        while (!supervisor.isLocked() && t <= 9000f) { params = kick(supervisor, t, params); t += 20f }
+        assertEquals(params.strengthVolume, params.mainVolume, "back to the preset's own at once")
+        params = params.copy(mainVolume = 3.3f)
+        repeat(100) { params = kick(supervisor, t, params); t += 20f }
+        assertTrue(supervisor.isLocked())
+        assertEquals(3.3f, params.mainVolume)
+    }
+
+    /** 6.5 s of 120 BPM kicks from [start]; the supervisor and the params it left. */
+    private fun lockFrom(start: ProcessingParams): Pair<AutoLockSupervisor, ProcessingParams> {
+        val supervisor = AutoLockSupervisor()
+        supervisor.startListening(1000f)
+        var params = start
+        var t = 1000f
+        while (t <= 7500f) { params = kick(supervisor, t, params); t += 20f }
+        return supervisor to params
+    }
+
+    private fun kick(supervisor: AutoLockSupervisor, t: Float, params: ProcessingParams): ProcessingParams {
+        val isBeat = (t % 500f) < 20f
+        val energies = FloatArray(8).also { it[1] = if (isBeat) 0.80f else 0.01f }
+        supervisor.pushFrame(t, SpectralData(bandEnergies = energies), if (isBeat) 0.75f else 0.02f, isBeat)
+        return supervisor.update(t, 0.85f, params)
+    }
+
+    @Test
     fun `manual knob tweak dissolves lock safely`() {
         val supervisor = AutoLockSupervisor()
         supervisor.startListening(1000f)

@@ -282,6 +282,7 @@ fn run_chain_measured(
         // 3) Gate
         let gate_open = gate.process(
             energy,
+            energy,
             TestPreset::GATE_THRESHOLD,
             TestPreset::GATE_AUTO_AMOUNT,
             TestPreset::GATE_SMOOTHING,

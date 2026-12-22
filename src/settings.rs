@@ -52,7 +52,11 @@ pub struct DeviceSettings {
 
 pub struct Settings {
     // === Original settings ===
+    /// INPUT VOLUME: how hot the trigger's input runs. Sensitivity, never strength.
     pub main_volume: f32,
+    /// The volume the strength is measured at. A preset sets it with `main_volume`;
+    /// the slider never moves it (see `audio::fork_input`).
+    pub strength_volume: f32,
     pub low_pass_freq: SharedF32,
     pub use_dark_mode: bool,
     pub start_scanning_on_startup: bool,
@@ -165,6 +169,7 @@ impl Settings {
     /// Does NOT touch connection/device/UI settings.
     pub fn apply_preset(&mut self, preset: &crate::presets::Preset) {
         self.main_volume = preset.main_volume;
+        self.strength_volume = preset.main_volume;
         self.frequency_mode = preset.frequency_mode;
         self.target_frequency = preset.target_frequency;
         self.gate_threshold = preset.gate_threshold;
@@ -219,6 +224,7 @@ impl Settings {
         } else {
             defaults.main_volume
         };
+        self.strength_volume = crate::audio::clean_strength_volume(self.strength_volume);
         self.gate_threshold = if self.gate_threshold.is_finite() {
             self.gate_threshold.clamp(0.0, 1.0)
         } else {
@@ -483,6 +489,7 @@ pub mod defaults {
 mod names {
     // Original
     pub const MAIN_VOLUME: &str = "main_volume";
+    pub const STRENGTH_VOLUME: &str = "strength_volume";
     pub const LOW_PASS_FREQ: &str = "low_pass_freq";
     pub const DARK_MODE: &str = "dark_mode";
     pub const START_SCANNING_ON_STARTUP: &str = "start_scanning_on_startup";
@@ -540,6 +547,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             main_volume: defaults::MAIN_VOLUME,
+            strength_volume: crate::audio::DEFAULT_STRENGTH_VOLUME,
             low_pass_freq: SharedF32::new(defaults::LOW_PASS_FREQ),
             use_dark_mode: defaults::DARK_MODE,
             start_scanning_on_startup: defaults::START_SCANNING_ON_STARTUP,
@@ -606,6 +614,8 @@ impl Default for Settings {
 impl Settings {
     pub fn load(storage: &dyn Storage) -> Self {
         let main_volume = get_value(storage, names::MAIN_VOLUME).unwrap_or(defaults::MAIN_VOLUME);
+        // Settings saved before the fork hold only the slider, which was the strength too.
+        let strength_volume = get_value(storage, names::STRENGTH_VOLUME).unwrap_or(main_volume);
         let low_pass_freq =
             get_value(storage, names::LOW_PASS_FREQ).unwrap_or(defaults::LOW_PASS_FREQ);
         let use_dark_mode = get_value(storage, names::DARK_MODE).unwrap_or(defaults::DARK_MODE);
@@ -697,6 +707,7 @@ impl Settings {
 
         Self {
             main_volume,
+            strength_volume,
             low_pass_freq: SharedF32::new(low_pass_freq),
             use_dark_mode,
             start_scanning_on_startup,
@@ -752,6 +763,7 @@ impl Settings {
     pub fn save(&self, storage: &mut dyn Storage) {
         // Original
         set_value(storage, names::MAIN_VOLUME, &self.main_volume);
+        set_value(storage, names::STRENGTH_VOLUME, &self.strength_volume);
         set_value(storage, names::LOW_PASS_FREQ, &self.low_pass_freq.load());
         set_value(storage, names::DARK_MODE, &self.use_dark_mode);
         set_value(storage, names::AUDIO_SOURCE_ID, &self.audio_source_id);
@@ -850,6 +862,57 @@ fn sanitize_device_range(multiplier: &mut f32, min: &mut f32, max: &mut f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct MemoryStorage(HashMap<String, String>);
+
+    impl Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn a_preset_sets_the_strength_and_the_input_volume_slider_never_moves_it() {
+        assert_eq!(defaults::MAIN_VOLUME, crate::audio::DEFAULT_STRENGTH_VOLUME);
+        let mut settings = Settings::default();
+        for preset in crate::presets::factory_presets() {
+            settings.apply_preset(&preset);
+            assert_eq!(settings.main_volume, preset.main_volume, "{}", preset.name);
+            assert_eq!(
+                settings.strength_volume, preset.main_volume,
+                "{}",
+                preset.name
+            );
+        }
+        settings.main_volume = 4.4;
+        let strength = settings.strength_volume;
+        let mut storage = MemoryStorage::default();
+        settings.save(&mut storage);
+        let loaded = Settings::load(&storage);
+        assert_eq!(
+            (loaded.main_volume, loaded.strength_volume),
+            (4.4, strength)
+        );
+    }
+
+    #[test]
+    fn settings_from_before_the_fork_keep_their_feel_and_an_extreme_cannot_become_a_strength() {
+        for (saved, strength) in [(2.4f32, 2.4f32), (0.0, 0.5), (5.0, 3.0)] {
+            let mut storage = MemoryStorage::default();
+            set_value(&mut storage, names::MAIN_VOLUME, &saved);
+            let mut loaded = Settings::load(&storage);
+            loaded.sanitize(); // as the app does right after loading
+            assert_eq!(
+                (loaded.main_volume, loaded.strength_volume),
+                (saved, strength)
+            );
+        }
+    }
 
     #[test]
     fn corrupt_persisted_controls_cannot_reach_log_sliders_or_device_clamps() {

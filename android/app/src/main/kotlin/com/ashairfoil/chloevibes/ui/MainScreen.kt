@@ -115,6 +115,8 @@ class MainScreenState {
 
     // Input — bass-drum boom defaults
     var mainVolume by mutableFloatStateOf(1.90f)
+    /** The preset's own volume; INPUT VOLUME moves against it and never changes it. */
+    var strengthVolume by mutableFloatStateOf(1.90f)
     var frequencyMode by mutableStateOf(FrequencyMode.LowPass)
     var targetFrequency by mutableFloatStateOf(120f)
 
@@ -185,6 +187,7 @@ class MainScreenState {
     var autoLockButtonLabel by mutableStateOf("FIND BOOM")
 
     fun syncFromParams(p: ProcessingParams) {
+        mainVolume = p.mainVolume
         frequencyMode = p.frequencyMode
         targetFrequency = p.targetFrequency
         gateThreshold = p.gateThreshold
@@ -209,6 +212,7 @@ class MainScreenState {
     fun applyPreset(preset: Preset) {
         selectedPresetName = preset.name
         mainVolume = preset.mainVolume
+        strengthVolume = preset.mainVolume
         outputSlewMs = preset.outputSlewMs
         frequencyMode = preset.frequencyMode
         targetFrequency = preset.targetFrequency
@@ -457,10 +461,10 @@ fun MainScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Promoted essentials under arousal: Volume + Ceiling
-            SectionHeader("INTENSITY")
+            // Promoted essentials under arousal: input volume (how easily) + ceiling (how hard)
+            SectionHeader("SENSITIVITY")
             LabeledSlider(
-                "Volume",
+                "Input volume",
                 state.mainVolume,
                 0f,
                 10f,
@@ -471,6 +475,13 @@ fun MainScreen(
             ) {
                 state.mainVolume = it; state.selectedPresetName = "Custom"; onParameterChanged()
             }
+            Text(
+                "How easily the music fires a hit. Never how hard it lands.",
+                color = ChloeColors.OnSurfaceDim,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            SectionHeader("INTENSITY")
             CeilingControl(
                 maxVibe = state.maxVibe,
                 minVibe = state.minVibe,

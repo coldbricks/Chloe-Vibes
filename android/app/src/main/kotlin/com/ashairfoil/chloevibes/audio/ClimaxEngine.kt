@@ -114,7 +114,13 @@ class ClimaxEngine {
         teaseDrop: Float,
         surgeBoost: Float,
         pulseDepth: Float,
-        pattern: ClimaxPattern
+        pattern: ClimaxPattern,
+        /** What the boost of an onset needs to be felt: with INPUT VOLUME down also the preset's own, unheard pulse. */
+        pulse: Float = input,
+        /** The toy's own gate; [gateOpen] is the music's. */
+        isHeard: Boolean = gateOpen,
+        /** How much later than the preset's pulse the toy's is at full: the boost is as far as it was then. */
+        peakLateMs: Float = 0f
     ): Float {
         // Allow envelope velocity overshoot headroom through when climax is off.
         val dry = input.coerceIn(0f, 1.20f)
@@ -199,7 +205,7 @@ class ClimaxEngine {
         }
 
         // ---- Onset boost: scales with cycle progression ----
-        if (isOnset && gateOpen && dry > 0.001f) {
+        if (isOnset && gateOpen && pulse > 0.001f) {
             val onsetScale = 0.14f + 0.22f * ramp
             onsetBoost =
                 (onsetBoost + onsetScale * onsetStrength.coerceIn(0f, 2.5f)).coerceAtMost(0.70f)
@@ -255,7 +261,7 @@ class ClimaxEngine {
         val arousalGain =
             (1f + (1.2f + momentumBonus) * ramp) * (1f + intensityClamped * 0.40f)
         // Dry silence (micro-pause / boom rest): no residual boost re-injection.
-        val gatedBoost = if (gateOpen && dry > 0.001f) onsetBoost else 0f
+        val gatedBoost = if (isHeard && dry > 0.001f) onsetBoost + peakLateMs * 0.0007f else 0f
 
         if (dry <= 0.001f) {
             motor2Output = 0f

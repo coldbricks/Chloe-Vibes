@@ -477,7 +477,12 @@ struct GuiApp {
     // NEW: cached spectral data for UI display
     last_spectral: SpectralData,
     prev_spectral: Option<SpectralData>,
+    /// Something plays, for the panels: either voice's gate.
     gate_is_open: bool,
+    /// The gate of what crosses at the preset's own volume too (audio::ForkedInput).
+    own_gate_open: bool,
+    /// INPUT VOLUME is sensitivity only: up, what it adds; down, the preset, unheard.
+    second_voice: audio::SecondVoice,
     climax_phase: f32,
 
     // Visualization history buffers
@@ -1101,6 +1106,8 @@ impl GuiApp {
         self.beat_detector = BeatDetector::new();
         self.envelope.reset();
         self.gate_is_open = false;
+        self.own_gate_open = false;
+        self.second_voice = audio::SecondVoice::new();
         self.last_onset_strength = 0.0;
         self.last_spectral = SpectralData::default();
         self.smoothed_energy = 0.0;
@@ -1296,6 +1303,8 @@ impl GuiApp {
             last_spectral: SpectralData::default(),
             prev_spectral: None,
             gate_is_open: false,
+            own_gate_open: false,
+            second_voice: audio::SecondVoice::new(),
             climax_phase: 0.0,
 
             // Visualization history
@@ -1809,30 +1818,51 @@ impl eframe::App for GuiApp {
                 };
                 let normalized_input = normalize_capture_energy(capture_energy);
 
-                // 3. Apply main volume and smooth for musical consistency
-                let energy = sanitize_unit(normalized_input * main_mul);
-                // Raw energy (pre-volume) for the gate so the threshold
-                // slider maps cleanly regardless of volume setting.
-                let raw_energy_for_gate = sanitize_unit(normalized_input);
+                // 3. Input volume is the trigger's sensitivity and nothing else:
+                // the gate hears the slider, the strength hears the same moment
+                // at the preset's own volume (audio::fork_input).
+                let strength_volume = self.settings.strength_volume;
+                let sensitivity = audio::input_sensitivity(main_mul, strength_volume);
+                let input = audio::fork_input(
+                    normalized_input,
+                    if main_mul == strength_volume {
+                        normalized_input
+                    } else {
+                        normalize_capture_energy(capture_energy * sensitivity)
+                    },
+                    strength_volume,
+                );
+                let energy = input.energy;
+                // The meters show what the trigger hears, on the threshold line's scale.
                 let rise_alpha = smoothing_alpha(delta_time, self.settings.input_rise_ms);
                 let fall_alpha = smoothing_alpha(delta_time, self.settings.input_fall_ms);
-                if energy >= self.smoothed_energy {
-                    self.smoothed_energy += (energy - self.smoothed_energy) * rise_alpha;
+                if input.gate >= self.smoothed_energy {
+                    self.smoothed_energy += (input.gate - self.smoothed_energy) * rise_alpha;
                 } else {
-                    self.smoothed_energy += (energy - self.smoothed_energy) * fall_alpha;
+                    self.smoothed_energy += (input.gate - self.smoothed_energy) * fall_alpha;
                 }
                 let stable_energy = sanitize_unit(self.smoothed_energy);
-                self.input_level = energy;
+                self.input_level = input.gate;
                 self.raw_energy = stable_energy;
                 self.using_rms_fallback = using_rms_fallback;
 
                 // 4. Gate FIRST (frozen chain: Spectral → Gate → Beat → …).
-                // Uses raw pre-volume energy so threshold is volume-independent
-                // (Android parity). Same fresh-frame rule: close smoothing is
-                // per-call, so duplicate ticks closed several times too fast.
+                // Opens on what crosses at the slider and at the preset's own volume;
+                // what only a raised slider lets in belongs to the second voice (Android
+                // parity). Same fresh-frame rule: close smoothing is per-call, so
+                // duplicate ticks closed several times too fast.
+                self.second_voice.set_sensitivity(sensitivity);
                 if fresh_spectral {
-                    self.gate_is_open = self.gate.process(
-                        raw_energy_for_gate,
+                    self.own_gate_open = self.gate.process(
+                        input.gate.min(normalized_input),
+                        normalized_input,
+                        self.settings.gate_threshold,
+                        self.settings.auto_gate_amount,
+                        self.settings.gate_smoothing,
+                    );
+                    self.second_voice.hear(
+                        input.gate,
+                        normalized_input,
                         self.settings.gate_threshold,
                         self.settings.auto_gate_amount,
                         self.settings.gate_smoothing,
@@ -1859,13 +1889,17 @@ impl eframe::App for GuiApp {
 
                 // Predictive onset: tempo-locked pre-trigger so attack lands
                 // on-beat. take_prefire injects strength floor + one-shot latch.
-                // Uses THIS frame's gate (not stale prior-frame).
+                // Uses THIS frame's gate (not stale prior-frame), and with INPUT
+                // VOLUME down also the preset's own.
                 let onset_already_played = detected_onset
                     && self.beat_detector.is_prefired_onset(current_time_ms);
                 let real_envelope_onset = detected_onset && !onset_already_played;
-                let (is_onset, onset_strength) = if !detected_onset && self.gate_is_open
-                    && energy > self.settings.gate_threshold * 0.40
-                {
+                let onset_floor = self.settings.gate_threshold * 0.40;
+                let loud_enough = input.heard.min(energy) > onset_floor;
+                let loud_to_second = input.heard.max(energy) > onset_floor;
+                let is_listening = self.own_gate_open && loud_enough
+                    || self.second_voice.preset_gate_open() && loud_to_second;
+                let (is_onset, onset_strength) = if !detected_onset && is_listening {
                     if let Some(pre_str) = self.beat_detector.take_prefire(current_time_ms) {
                         (true, pre_str)
                     } else {
@@ -1877,9 +1911,9 @@ impl eframe::App for GuiApp {
 
                 // Single onset threshold 1.05 (matches envelope drive; kills
                 // the old 1.02–1.05 dead band that ate weak real onsets).
-                let onset_ok = is_onset
-                    && onset_strength > 1.05
-                    && energy > self.settings.gate_threshold * 0.40;
+                // Each voice takes the beats it hears itself.
+                let onset_ok = is_onset && onset_strength > 1.05 && loud_enough;
+                let second_onset = is_onset && onset_strength > 1.05 && loud_to_second;
 
                 #[cfg(debug_assertions)]
                 if onset_ok {
@@ -1887,42 +1921,104 @@ impl eframe::App for GuiApp {
                 }
 
                 // 6. Envelope ADSR (the big upgrade)
-                let envelope_output = self.envelope.drive_with_onset_status(
-                    self.gate_is_open,
-                    energy,
-                    onset_ok,
-                    onset_strength,
+                let effective_threshold = self.gate.effective_threshold(
+                    self.settings.gate_threshold,
+                    self.settings.auto_gate_amount,
+                );
+                let settings = &self.settings;
+                let centroid = self.last_spectral.spectral_centroid;
+                let drive = |envelope: &mut EnvelopeProcessor,
+                             attack_ms: f32,
+                             gate_open: bool,
+                             energy: f32,
+                             is_onset: bool,
+                             onset_strength: f32,
+                             onset_already_played: bool| {
+                    envelope.drive_with_onset_status(
+                        gate_open,
+                        energy,
+                        is_onset,
+                        onset_strength,
+                        current_time_ms,
+                        settings.trigger_mode,
+                        effective_threshold,
+                        settings.threshold_knee,
+                        settings.dynamic_curve,
+                        settings.binary_level,
+                        settings.hybrid_blend,
+                        attack_ms,
+                        settings.decay_ms,
+                        settings.sustain_level,
+                        settings.release_ms,
+                        settings.attack_curve,
+                        settings.decay_curve,
+                        settings.release_curve,
+                        centroid,
+                        onset_already_played,
+                    )
+                };
+                // What a raised INPUT VOLUME adds is a second, soft voice. It goes first:
+                // with the slider down it is the preset, unheard, and says how a late
+                // kick starts.
+                self.second_voice.step(
                     current_time_ms,
-                    self.settings.trigger_mode,
-                    self.gate.effective_threshold(
-                        self.settings.gate_threshold,
-                        self.settings.auto_gate_amount,
-                    ),
-                    self.settings.threshold_knee,
-                    self.settings.dynamic_curve,
-                    self.settings.binary_level,
-                    self.settings.hybrid_blend,
-                    self.settings.attack_ms,
-                    self.settings.decay_ms,
-                    self.settings.sustain_level,
-                    self.settings.release_ms,
-                    self.settings.attack_curve,
-                    self.settings.decay_curve,
-                    self.settings.release_curve,
-                    self.last_spectral.spectral_centroid,
+                    input.gate,
+                    normalized_input,
+                    effective_threshold,
+                    strength_volume,
+                    second_onset,
+                    onset_strength,
                     onset_already_played,
+                    |envelope, gate_open, energy, is_onset, onset_strength| {
+                        drive(
+                            envelope,
+                            settings.attack_ms,
+                            gate_open,
+                            energy,
+                            is_onset,
+                            onset_strength,
+                            onset_already_played,
+                        )
+                    },
+                );
+                let is_late_kick = self
+                    .second_voice
+                    .starts_late(current_time_ms, self.own_gate_open);
+                let envelope_output = drive(
+                    &mut self.envelope,
+                    self.second_voice
+                        .attack_ms(current_time_ms, settings.attack_ms),
+                    self.own_gate_open,
+                    if is_late_kick { self.second_voice.own_energy } else { energy },
+                    onset_ok || is_late_kick,
+                    if is_late_kick { self.second_voice.own_onset } else { onset_strength },
+                    self.second_voice.is_played_ahead(onset_already_played),
                 );
 
-                if !detected_onset && onset_ok && self.envelope.triggered_at(current_time_ms) {
+                let starts_pulse = onset_ok && self.envelope.triggered_at(current_time_ms);
+                if !detected_onset
+                    && self
+                        .second_voice
+                        .starts_preset_pulse(current_time_ms, starts_pulse)
+                {
                     self.beat_detector.confirm_prefire(current_time_ms);
                 }
 
-                // 7. Optional climax modulation layer
-                let shaped_output = self.climax_engine.process(
+                let voice_output = self.second_voice.join(
+                    current_time_ms,
+                    &self.envelope,
                     envelope_output,
+                    self.own_gate_open,
+                );
+                self.gate_is_open = self.own_gate_open || self.second_voice.gate_open();
+
+                // 7. Optional climax modulation layer. It builds on the music and the
+                // beats at the preset's own volume, wherever INPUT VOLUME stands.
+                let shaped_output = self.climax_engine.process_with_unheard_pulse(
+                    voice_output,
                     energy,
-                    self.gate_is_open,
-                    onset_ok,
+                    self.own_gate_open || self.second_voice.preset_gate_open(),
+                    onset_ok && self.own_gate_open || self.second_voice.preset_beat(),
                     onset_strength,
                     current_time_ms,
                     self.settings.climax_mode_enabled,
@@ -1933,6 +2029,9 @@ impl eframe::App for GuiApp {
                     self.settings.climax_surge_boost,
                     self.settings.climax_pulse_depth,
                     self.settings.climax_pattern,
+                    voice_output.max(self.second_voice.preset_level()),
+                    self.own_gate_open,
+                    self.second_voice.peak_late_ms(self.settings.attack_ms),
                 );
                 self.climax_phase = if self.settings.climax_mode_enabled {
                     self.climax_engine.phase_progress(
@@ -1949,10 +2048,11 @@ impl eframe::App for GuiApp {
                 // true zero through map_output so min_vibe cannot re-enter rests.
                 // Climax engine is NOT reset so minutes of build-up survive.
                 let is_silent = energy < 0.005
-                    && !self.gate_is_open
-                    && self.envelope.state == audio::EnvelopeState::Idle;
+                    && !self.own_gate_open
+                    && self.envelope.state == audio::EnvelopeState::Idle
+                    && !self.second_voice.is_playing;
                 let silence_class_pre = is_silent
-                    || self.envelope.silence_event
+                    || (self.envelope.silence_event && !self.second_voice.is_playing)
                     || self.climax_engine.silence_event;
                 let final_intensity = audio::map_output(
                     shaped_output,
@@ -2031,7 +2131,7 @@ impl eframe::App for GuiApp {
                 self.auto_lock.tick(
                     current_time_ms,
                     &self.last_spectral,
-                    raw_energy_for_gate,
+                    normalized_input,
                     detected_onset,
                     envelope_output,
                     using_rms_fallback,
@@ -2120,9 +2220,10 @@ impl eframe::App for GuiApp {
             //   sizzle), legacy dual-motor music path.
             let is_silent = self.raw_energy < 0.005
                 && !self.gate_is_open
-                && self.envelope.state == audio::EnvelopeState::Idle;
+                && self.envelope.state == audio::EnvelopeState::Idle
+                && !self.second_voice.is_playing;
             let m2_silence = !capture_fresh || !self.capture_active.load(Ordering::Acquire) || is_silent
-                || self.envelope.silence_event
+                || (self.envelope.silence_event && !self.second_voice.is_playing)
                 || self.climax_engine.silence_event;
             let motor2_target = if m2_silence {
                 0.0
@@ -2298,6 +2399,7 @@ impl eframe::App for GuiApp {
                     self.settings.use_advanced_processing = false;
                     self.settings.climax_mode_enabled = false;
                     self.envelope.reset();
+                    self.second_voice = audio::SecondVoice::new();
                     self.climax_engine.reset(current_time_ms);
                     mark_custom(&mut self.settings);
                 }
@@ -2562,7 +2664,7 @@ impl eframe::App for GuiApp {
                 ui.add_space(4.0);
 
                 // ==========================================================
-                // INPUT — Volume + Frequency Filter
+                // INPUT — Input volume (sensitivity) + Frequency Filter
                 // ==========================================================
 
                 ui.horizontal(|ui| {
@@ -2574,14 +2676,16 @@ impl eframe::App for GuiApp {
                         .clamp(0.0, 1.0)
                         .powf(1.0 / 3.0);
                     let slider = ui.add(
-                        Slider::new(&mut vol_t, 0.0..=1.0).text("Volume"),
+                        Slider::new(&mut vol_t, 0.0..=1.0).text("Input volume"),
+                    ).on_hover_text(
+                        "Sensitivity: how easily the music fires a hit. It never makes a hit stronger; Gain and Ceiling do that. Double-click for the preset's own.",
                     );
                     if slider.changed() {
                         self.settings.main_volume = vol_t.powi(3) * vol_max;
                         mark_custom(&mut self.settings);
                     }
                     if slider.double_clicked() {
-                        self.settings.main_volume = defaults::MAIN_VOLUME;
+                        self.settings.main_volume = self.settings.strength_volume;
                     }
                     ui.label(
                         RichText::new(format!(
@@ -3929,6 +4033,7 @@ fn apply_chloe_rhythm_profile(settings: &mut Settings, profile: ChloeRhythmProfi
         ChloeRhythmProfile::Loose => {
             settings.current_preset_name = String::from("Deep 90");
             settings.main_volume = 1.85;
+            settings.strength_volume = 1.85;
             settings.target_frequency = 100.0;
             settings.gate_threshold = 0.13;
             settings.binary_level = 0.80;
@@ -3943,6 +4048,7 @@ fn apply_chloe_rhythm_profile(settings: &mut Settings, profile: ChloeRhythmProfi
         ChloeRhythmProfile::Medium => {
             settings.current_preset_name = String::from("Club 125");
             settings.main_volume = 1.90;
+            settings.strength_volume = 1.90;
             settings.target_frequency = 120.0;
             settings.gate_threshold = 0.14;
             settings.binary_level = 0.82;
@@ -3958,6 +4064,7 @@ fn apply_chloe_rhythm_profile(settings: &mut Settings, profile: ChloeRhythmProfi
         ChloeRhythmProfile::Ultimate => {
             settings.current_preset_name = String::from("Hard 140");
             settings.main_volume = 2.15;
+            settings.strength_volume = 2.15;
             settings.target_frequency = 120.0;
             settings.gate_threshold = 0.16;
             settings.binary_level = 0.90;

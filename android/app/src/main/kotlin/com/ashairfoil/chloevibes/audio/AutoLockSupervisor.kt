@@ -214,6 +214,9 @@ class AutoLockSupervisor {
 
     var snapshot: LockParams? = null
         private set
+    /** Where INPUT VOLUME sat before the first lock; [revert] returns it there with [snapshot]. */
+    var volumeBeforeLock: Float = DEFAULT_STRENGTH_VOLUME
+        private set
     var lastReport: LockReport? = null
         private set
 
@@ -272,7 +275,7 @@ class AutoLockSupervisor {
         state = AutoLockState.Idle
         val snap = snapshot ?: return currentParams
         snapshot = null
-        return snap.applyTo(currentParams)
+        return snap.applyTo(currentParams).copy(mainVolume = volumeBeforeLock)
     }
 
     fun keep() {
@@ -411,6 +414,7 @@ class AutoLockSupervisor {
         val target = mapFeatures(features, params)
         if (snapshot == null) {
             snapshot = LockParams.capture(params)
+            volumeBeforeLock = params.mainVolume
         }
 
         val from = LockParams.capture(params)
@@ -418,6 +422,9 @@ class AutoLockSupervisor {
 
         // Enums switch immediately; auto-gate zeroed; climax disabled during boom; floats glide
         val committed = params.copy(
+            // The gate is fitted at the preset's own volume, so INPUT VOLUME (the trigger's
+            // sensitivity) returns there. 0 stays silent. The strength is never written.
+            mainVolume = if (params.mainVolume > 0f) params.strengthVolume else 0f,
             frequencyMode = target.frequencyMode,
             triggerMode = target.triggerMode,
             autoGateAmount = target.autoGateAmount,

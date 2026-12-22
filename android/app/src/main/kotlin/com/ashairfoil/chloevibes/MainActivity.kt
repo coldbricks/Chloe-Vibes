@@ -383,6 +383,7 @@ class MainActivity : ComponentActivity() {
         audioCaptureManager.apply {
             manualTempoBpm = uiState.manualTempoBpm
             mainVolume = uiState.mainVolume
+            strengthVolume = uiState.strengthVolume
             frequencyMode = uiState.frequencyMode
             targetFrequency = uiState.targetFrequency
             gateThreshold = uiState.gateThreshold

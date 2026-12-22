@@ -50,11 +50,14 @@ const VALID_ENERGY: f32 = 0.002;
 // ---------------------------------------------------------------------------
 
 /// Every Settings field FIND BOOM is allowed to write — and ONLY those.
-/// main_volume, output_gain, min_vibe, max_vibe, climax intensity/cycle,
+/// strength_volume, output_gain, min_vibe, max_vibe, climax intensity/cycle,
 /// and trim_ms are deliberately absent: the supervisor cannot raise the
 /// user's consent ceiling, only reshape the boom inside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockParams {
+    /// INPUT VOLUME, the trigger's sensitivity. A lock fits `gate_threshold` at
+    /// the preset's own volume, so it returns the slider there; 0 stays silent.
+    main_volume: f32,
     frequency_mode: FrequencyMode,
     target_frequency: f32,
     trigger_mode: TriggerMode,
@@ -81,6 +84,7 @@ pub struct LockParams {
 impl LockParams {
     fn capture(s: &Settings) -> Self {
         Self {
+            main_volume: s.main_volume,
             frequency_mode: s.frequency_mode,
             target_frequency: s.target_frequency,
             trigger_mode: s.trigger_mode,
@@ -106,6 +110,7 @@ impl LockParams {
 
     /// Apply a complete snapshot of the fields the tuner owns.
     pub fn apply(&self, s: &mut Settings) {
+        s.main_volume = self.main_volume;
         s.frequency_mode = self.frequency_mode;
         s.target_frequency = self.target_frequency;
         s.trigger_mode = self.trigger_mode;
@@ -157,6 +162,7 @@ impl LockParams {
         let l = |x: f32, y: f32| x + (y - x) * t;
         Self {
             // Enums commit at glide start (no onset-boundary scheduling in P1)
+            main_volume: b.main_volume,
             frequency_mode: b.frequency_mode,
             trigger_mode: b.trigger_mode,
             target_frequency: l(a.target_frequency, b.target_frequency),
@@ -550,7 +556,8 @@ impl AutoLock {
         }
 
         let from = LockParams::capture(settings);
-        // Enums switch immediately; floats glide from current values.
+        // Enums and INPUT VOLUME switch immediately; floats glide from current values.
+        settings.main_volume = target.main_volume;
         settings.frequency_mode = target.frequency_mode;
         settings.trigger_mode = target.trigger_mode;
         settings.auto_gate_amount = target.auto_gate_amount;
@@ -895,6 +902,11 @@ impl AutoLock {
         let output_slew_ms = (0.10 * t).clamp(30.0, 55.0);
 
         LockParams {
+            main_volume: if settings.main_volume > 0.0 {
+                settings.strength_volume
+            } else {
+                0.0
+            },
             frequency_mode,
             target_frequency,
             trigger_mode,
@@ -1077,7 +1089,8 @@ mod tests {
                 let energy_raw = SpectralAnalyzer::extract_energy(&sd, FrequencyMode::Full, 200.0);
                 let normalized = normalize(energy_raw);
                 let energy = (normalized * main_volume).clamp(0.0, 1.0);
-                let _gate_open = gate.process(normalized, settings.gate_threshold, 0.0, 0.22);
+                let _gate_open =
+                    gate.process(normalized, normalized, settings.gate_threshold, 0.0, 0.22);
                 let (onset, strength) = beat.process(sd.spectral_flux, tick_ms);
                 let onset_ok = onset && strength > 1.02 && energy > settings.gate_threshold * 0.40;
                 if onset_ok {
@@ -1249,6 +1262,7 @@ mod tests {
     fn never_touches_ceiling_fields() {
         let mut probe = Settings {
             main_volume: 1.234,
+            strength_volume: 2.345,
             output_gain: 0.777,
             min_vibe: 0.111,
             max_vibe: 0.888,
@@ -1286,8 +1300,10 @@ mod tests {
             );
         }
         assert!(al.is_locked());
-        // Consent ceiling: volume / gain / range / climax intensity untouched.
-        assert_eq!(probe.main_volume, 1.234);
+        // Consent ceiling: strength volume / gain / range / climax intensity untouched.
+        assert_eq!(probe.strength_volume, 2.345);
+        // INPUT VOLUME is sensitivity only: it goes where the gate was fitted.
+        assert_eq!(probe.main_volume, 2.345);
         assert_eq!(probe.output_gain, 0.777);
         assert_eq!(probe.min_vibe, 0.111);
         assert_eq!(probe.max_vibe, 0.888);
@@ -1440,8 +1456,34 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_fits_the_same_wherever_input_volume_sat_and_revert_returns_it() {
+        let own = run_synthetic_session(1, 500.0, 0.8).1;
+        assert_eq!(own.main_volume, own.strength_volume);
+        for moved in [0.6, 4.5] {
+            let start = Settings {
+                main_volume: moved,
+                ..Default::default()
+            };
+            let (mut al, mut settings, _) = run_synthetic_from_settings(1, 500.0, 0.8, start);
+            assert_eq!(LockParams::capture(&settings), LockParams::capture(&own));
+            assert_eq!(settings.strength_volume, own.strength_volume);
+            al.revert(&mut settings);
+            assert_eq!(settings.main_volume, moved);
+        }
+        // 0 is silence, and a lock never wakes a silenced toy.
+        let muted = Settings {
+            main_volume: 0.0,
+            ..Default::default()
+        };
+        let (al, settings, _) = run_synthetic_from_settings(1, 500.0, 0.8, muted);
+        assert!(al.is_locked());
+        assert_eq!(settings.main_volume, 0.0);
+    }
+
+    #[test]
     fn revert_and_save_restore_auto_gate_climax_and_preset_name() {
         let original = Settings {
+            main_volume: 0.9,
             auto_gate_amount: 0.73,
             climax_mode_enabled: true,
             current_preset_name: String::from("My performance"),
@@ -1772,11 +1814,13 @@ mod tests {
             let mut gate = crate::audio::Gate::new();
             assert!(gate.process(
                 quiet.energy_hit,
+                quiet.energy_hit,
                 quiet_target.gate_threshold,
                 0.0,
                 quiet_target.gate_smoothing
             ));
             assert!(!gate.process(
+                quiet.energy_floor,
                 quiet.energy_floor,
                 quiet_target.gate_threshold,
                 0.0,
