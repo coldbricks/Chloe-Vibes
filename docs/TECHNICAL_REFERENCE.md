@@ -1,6 +1,6 @@
 # ChloeVibes — Technical Reference
 
-Software version **1.8.0**. Product overview and install: [root README](../README.md).
+Software version **1.9.0**. Product overview and install: [root README](../README.md).
 
 This document is the long-form engineering reference (signal chain, protocols, parity, limitations, CI).
 
@@ -17,7 +17,7 @@ This document is the long-form engineering reference (signal chain, protocols, p
 | Spectral resolution | 2048-point FFT, 1024 usable bins, 23.4 Hz per bin at 48 kHz |
 | Output interface | Lovense BLE UART services; Buttplug 9.0.9 client on desktop |
 | Output resolution | Normalized DSP output; Lovense BLE commands use integer intensity 0 to 20 |
-| Software version | 1.8.0 |
+| Software version | 1.9.0 |
 | License | MIT |
 
 ---
@@ -120,6 +120,8 @@ Changing algorithms resets the gate, beat detector, envelope, modulation state, 
 ### 2.8 FIND BOOM / AUTO-LOCK
 
 One-press tuning of the envelope to the bass (UI label **FIND BOOM**). It listens for 4 to 30 seconds to what the user's own frequency filter lets through (with no filter it brings a 120 Hz low pass), sets the threshold where the gate opens once per bass hit, and fits A, D, S, R and the decay curve to the measured hit. All of it comes from the sound, none of it from the tempo. Without clear hits it changes nothing and says so.
+
+**Intensity** sets how hard the fitted hits land. A fit starts at 80% and then keeps the last setting; at 100% the hits run at full output for their whole length. The ceiling still has the last word.
 
 The fitted response is a bass-drum waveform: instant peak, a decay as long as the hit itself rings, then rest before the next one. Every press starts a fresh listen using audio arriving after that press.
 
@@ -269,8 +271,8 @@ Desktop dispatch compares the final requested values for every vibration and osc
 | Output resolution | Lovense 0–20 integer |
 | Command pacing | Desktop loop: at most 50 Hz; Android ordinary BLE writes: at least 28 ms apart (~36 Hz), stop writes: 12 ms |
 | Desktop stack | Rust, eframe/egui 0.33.3, Buttplug 9.0.9 |
-| Desktop package | `chloe-vibes` 1.8.0 |
-| Android stack | `com.ashairfoil.chloevibes` 1.8.0 (versionCode 11) |
+| Desktop package | `chloe-vibes` 1.9.0 |
+| Android stack | `com.ashairfoil.chloevibes` 1.9.0 (versionCode 12) |
 | Android SDK | Minimum API 26 (Android 8.0); target / compile API 35 |
 | Stop behavior | Both clients: 2 s pipeline watchdog; desktop: panic-stop and stop-error feedback; Android: stop latch |
 | License | MIT |
@@ -301,7 +303,11 @@ Edits select Custom and update the same parameters as the detailed sliders. On W
 
 If Windows reports no playback, start audio and check the Windows playback device. A missing capture stream holds output at zero while the app attempts recovery. On Android, Waiting for audio means the selected source has not supplied a recent frame; it does not activate the other source.
 
-Windows **Output delay** adds 0–500 ms to both motor channels when haptics arrive before audio. It cannot make late haptics arrive earlier. The beat predictor is a separate feature and does not measure or automatically calibrate Bluetooth latency.
+**Toy later** (also **Output delay** on Windows) adds 0–500 ms to both motor channels when haptics arrive before audio, as they do with Bluetooth headphones. ChloeVibes hears the music live, so it cannot make late haptics arrive earlier. Android remembers one value for Bluetooth sound and one for speaker or wired sound. A stop never waits: it goes straight to the device and drops every delayed level.
+
+The **Metronome** (Windows: header button; Android: SYNC card) plays a 120 BPM boop through the normal media output, so it takes the same path to the device as music, and replaces the envelope with one short pulse per boop while it runs. Raise **Toy later** until the pulse and the boop land together. Ceiling, gain and input volume stay as set, and the previous sound settings return when the metronome stops. FIND BOOM does not listen while it runs. On Android other players pause for it, and it stops when the app leaves the screen.
+
+The beat predictor is a separate feature and does not measure or automatically calibrate Bluetooth latency.
 
 ### 8.3 Saved settings and diagnostics
 

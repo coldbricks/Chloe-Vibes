@@ -51,7 +51,7 @@ Device commands wake when a new output is available. Each device retains a maxim
 
 Code signing and the application icon do not change audio or Bluetooth timing.
 
-## Tap Tempo and timing tests
+## Tap Tempo, metronome and test sounds
 
 Tap **TAP TEMPO** four times near the top of the app. **Manual** shows the selected
 BPM; **Auto** clears the tap sequence and returns to detected tempo. Taps guide
@@ -59,7 +59,13 @@ prediction in the advanced engine, while real audio anchors each prediction.
 They never start playback, enable a device, change a preset/gate, or generate
 standalone motor pulses. The original RMS algorithm does not use tempo hints.
 
-Open **Timing test** to choose a tone, a 40–400 Hz sweep, or a four-bar groove:
+Open **Metronome** in the header to line the toy up with the sound. It plays one
+boop every half second, and the toy gives one short pulse for each. If you feel
+the pulse before you hear the boop, raise **Toy later** until they land together;
+Bluetooth headphones often need 150 to 250 ms. Your own sound settings return
+when it stops, and the delay stays.
+
+The same window can play a tone, a 40–400 Hz sweep, or a four-bar groove:
 **Wet Floor Bass**, **Tile Room Throb**, or **How Long You Last**. Play once plays
 one excerpt; Loop repeats for up to 60 seconds. Stop audio, closing the panel,
 changing the audio route, or Stop all devices ends the test. The embedded groove
@@ -68,8 +74,8 @@ clips need no separate music files.
 Test audio passes through the selected playback endpoint and ordinary capture,
 frequency focus, gate and device controls. Choose a tone within the selected
 frequency range and adjust its audio level if it does not pass the gate. The
-test preserves presets, gates and device limits. Its meter reports software
-output, not physical motor motion. Added haptic delay should remain zero unless
+test sounds preserve presets, gates and device limits. The meter reports software
+output, not physical motor motion. **Toy later** should remain zero unless
 the vibration arrives before the sound; it cannot make a late motor arrive sooner.
 
 For source and visualization diagnostics without connecting to a server or

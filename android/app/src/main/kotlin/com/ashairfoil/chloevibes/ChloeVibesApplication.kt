@@ -1,13 +1,20 @@
 package com.ashairfoil.chloevibes
 
 import android.app.Application
+import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.ashairfoil.chloevibes.audio.AudioCaptureManager
 import com.ashairfoil.chloevibes.audio.AudioSourceMode
+import com.ashairfoil.chloevibes.audio.SoundRoute
+import com.ashairfoil.chloevibes.audio.ToyDelay
 import com.ashairfoil.chloevibes.device.BleDeviceManager
 import com.ashairfoil.chloevibes.device.ConnectionState
 import kotlin.math.roundToInt
@@ -30,6 +37,28 @@ class ChloeVibesApplication : Application() {
     private var diagnosticLastRouteMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioWatchdog = AudioPipelineWatchdog()
+
+    /** SYNC: levels that wait for the sound have a thread of their own, so a busy screen never shifts the beat. */
+    private val syncHandler by lazy {
+        Handler(HandlerThread("ChloeVibes-ToySync", android.os.Process.THREAD_PRIORITY_AUDIO).apply { start() }.looper)
+    }
+    private val toyDelay = ToyDelay(
+        lock = outputLock,
+        nowMs = SystemClock::uptimeMillis,
+        postAt = { atMs, run -> syncHandler.postAtTime(run, atMs) },
+        send = ::sendLevelLocked
+    )
+    private val syncPrefs by lazy { getSharedPreferences("toy_sync", Context.MODE_PRIVATE) }
+
+    /** Where the sound comes out now; each route remembers its own [toyLaterMs]. */
+    @Volatile
+    var soundRoute = SoundRoute.Speaker
+        private set
+
+    /** How long the toy waits for the sound, 0 to [ToyDelay.MAX_MS]. */
+    @Volatile
+    var toyLaterMs = 0
+        private set
 
     @Volatile
     private var outputOwner = OutputOwner.Idle
@@ -84,6 +113,18 @@ class ChloeVibesApplication : Application() {
         audioCaptureManager = AudioCaptureManager(applicationContext)
         bleDeviceManager = BleDeviceManager(applicationContext)
 
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        fun readRoute() {
+            val outputs = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+            soundRoute = SoundRoute.of(outputs.map { it.type })
+            toyLaterMs = syncPrefs.getInt(soundRoute.name, 0).coerceIn(0, ToyDelay.MAX_MS)
+        }
+        readRoute()
+        audioManager?.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = readRoute()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = readRoute()
+        }, mainHandler)
+
         // The Application owns the only audio-to-device route. This prevents
         // an Activity callback from racing a bound companion session.
         // Writes are fenced under outputLock so a post-stop frame can never
@@ -92,18 +133,14 @@ class ChloeVibesApplication : Application() {
             synchronized(outputLock) {
                 logOutputRouteLocked(output, output)
                 if (outputOwner != OutputOwner.Audio) return@synchronized
-                bleDeviceManager.setIntensity(output)
+                toyDelay.offer(output, output, toyLaterMs)
             }
         }
         audioCaptureManager.onDualOutputUpdate = { motor1, motor2 ->
             synchronized(outputLock) {
                 logOutputRouteLocked(motor1, motor2)
                 if (outputOwner != OutputOwner.Audio) return@synchronized
-                if (bleDeviceManager.isDualMotor) {
-                    bleDeviceManager.setDualIntensity(motor1, motor2)
-                } else {
-                    bleDeviceManager.setIntensity(motor1)
-                }
+                toyDelay.offer(motor1, motor2, toyLaterMs)
             }
         }
         // Fail-closed: persistent processing errors must zero motors.
@@ -117,6 +154,20 @@ class ChloeVibesApplication : Application() {
     }
 
     fun currentSafetyUiState(): SafetyUiState = safetyUiState
+
+    fun setToyLater(ms: Int) {
+        toyLaterMs = ms.coerceIn(0, ToyDelay.MAX_MS)
+        syncPrefs.edit().putInt(soundRoute.name, toyLaterMs).apply()
+    }
+
+    private fun sendLevelLocked(motor1: Float, motor2: Float) {
+        if (outputOwner != OutputOwner.Audio) return
+        if (bleDeviceManager.isDualMotor) {
+            bleDeviceManager.setDualIntensity(motor1, motor2)
+        } else {
+            bleDeviceManager.setIntensity(motor1)
+        }
+    }
 
     private fun logOutputRouteLocked(motor1: Float, motor2: Float) {
         if (!diagnosticsEnabled) return
@@ -457,8 +508,11 @@ class ChloeVibesApplication : Application() {
         AudioCaptureService.stop(applicationContext)
     }
 
-    private fun stopMotorsSafely(): Boolean =
-        runCatching { bleDeviceManager.stopMotors() }.isSuccess
+    /** Always under [outputLock]. Levels still waiting for their sound are dropped with it. */
+    private fun stopMotorsSafely(): Boolean {
+        toyDelay.clear()
+        return runCatching { bleDeviceManager.stopMotors() }.isSuccess
+    }
 
     private enum class OutputOwner {
         Idle,

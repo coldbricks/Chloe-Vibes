@@ -153,6 +153,8 @@ pub struct Settings {
     /// Final-stage output multiplier (0.0 - 2.0). Applied after min/max
     /// range mapping, before device send.
     pub output_gain: f32,
+    /// INTENSITY as last set (0..1): where FIND BOOM puts the gain.
+    pub boom_intensity: f32,
 
     // -- Use new processing pipeline --
     /// When true, uses the new spectral analysis + ADSR pipeline.
@@ -309,6 +311,11 @@ impl Settings {
             self.output_gain.clamp(0.0, 5.0)
         } else {
             defaults.output_gain
+        };
+        self.boom_intensity = if self.boom_intensity.is_finite() {
+            self.boom_intensity.clamp(0.0, 1.0)
+        } else {
+            defaults.boom_intensity
         };
         self.input_rise_ms = if self.input_rise_ms.is_finite() {
             self.input_rise_ms.clamp(1.0, 1000.0)
@@ -532,6 +539,7 @@ mod names {
     pub const CLIMAX_PULSE_DEPTH: &str = "climax_pulse_depth";
     pub const CLIMAX_PATTERN: &str = "climax_pattern";
     pub const OUTPUT_GAIN: &str = "output_gain";
+    pub const BOOM_INTENSITY: &str = "boom_intensity";
     pub const ENABLE_PERSISTENCE: &str = "enable_persistence";
     pub const HOLD_DELAY_MS: &str = "hold_delay_ms";
     pub const DECAY_RATE_PER_SEC: &str = "decay_rate_per_sec";
@@ -596,6 +604,7 @@ impl Default for Settings {
             climax_pattern: defaults::CLIMAX_PATTERN,
 
             output_gain: defaults::OUTPUT_GAIN,
+            boom_intensity: crate::auto_lock::DEFAULT_BOOM_INTENSITY,
 
             enable_persistence: defaults::ENABLE_PERSISTENCE,
             hold_delay_ms: defaults::HOLD_DELAY_MS,
@@ -691,6 +700,8 @@ impl Settings {
             get_value(storage, names::CLIMAX_PATTERN).unwrap_or(defaults::CLIMAX_PATTERN);
 
         let output_gain = get_value(storage, names::OUTPUT_GAIN).unwrap_or(defaults::OUTPUT_GAIN);
+        let boom_intensity = get_value(storage, names::BOOM_INTENSITY)
+            .unwrap_or(crate::auto_lock::DEFAULT_BOOM_INTENSITY);
 
         let enable_persistence =
             get_value(storage, names::ENABLE_PERSISTENCE).unwrap_or(defaults::ENABLE_PERSISTENCE);
@@ -752,6 +763,7 @@ impl Settings {
             climax_pulse_depth,
             climax_pattern,
             output_gain,
+            boom_intensity,
             enable_persistence,
             hold_delay_ms,
             decay_rate_per_sec,
@@ -829,6 +841,7 @@ impl Settings {
         set_value(storage, names::CLIMAX_PULSE_DEPTH, &self.climax_pulse_depth);
         set_value(storage, names::CLIMAX_PATTERN, &self.climax_pattern);
         set_value(storage, names::OUTPUT_GAIN, &self.output_gain);
+        set_value(storage, names::BOOM_INTENSITY, &self.boom_intensity);
         set_value(storage, names::ENABLE_PERSISTENCE, &self.enable_persistence);
         set_value(storage, names::HOLD_DELAY_MS, &self.hold_delay_ms);
         set_value(storage, names::DECAY_RATE_PER_SEC, &self.decay_rate_per_sec);

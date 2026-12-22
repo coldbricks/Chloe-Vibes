@@ -53,8 +53,14 @@ rolling peak), so each fits its line on its own scale.
 The fitted fields are frequency focus, trigger parameters, envelope timing
 and curves, output slew, gate threshold, and gate smoothing. A fit sets
 auto-gate to zero and disables Climax to isolate the boom response. It does
-not adjust `strength_volume`, `output_gain`, `min_vibe`, `max_vibe`, device
+not adjust `strength_volume`, `min_vibe`, `max_vibe`, device
 multipliers, Climax intensity/cycle parameters, or timing delay.
+
+**INTENSITY** is how hard a plain hit lands: `output_gain`, read as what it makes of
+one (`boom_intensity_of`). A hit's strength is measured as the sound crosses the line,
+before its peak, so a lock at unity gain came out low. A lock therefore puts the gain
+at the remembered INTENSITY, 80% until the user moves it. `max_vibe` still has the last
+word, moving INTENSITY keeps the lock, and Revert brings the old gain back.
 
 `main_volume` (Input volume) is the trigger's sensitivity and does not set
 strength. The gate threshold is fitted at the preset's own volume, so a fit

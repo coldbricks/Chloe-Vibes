@@ -149,6 +149,38 @@ data class LockParams(
     }
 }
 
+// ---------------------------------------------------------------------------
+// INTENSITY -- how hard the hits land
+// ---------------------------------------------------------------------------
+
+const val DEFAULT_BOOM_INTENSITY = 0.8f
+
+/** What INTENSITY 100% drives a plain hit to. Above full, so the toy's motor is up before the hit is over. */
+private const val FULL_DRIVE = 1.35f
+
+/** The loudness share of a plain hit: it is measured as the sound crosses the line, before its peak. */
+private const val PLAIN_HIT_LOUDNESS = 0.6f
+
+/** What a plain hit is worth before the gain. The line is left out: moving it moves no other control. */
+internal fun plainHit(p: ProcessingParams): Float {
+    val blend = p.hybridBlend.coerceIn(0f, 1f)
+    val hit = when (p.triggerMode) {
+        TriggerMode.Dynamic -> PLAIN_HIT_LOUDNESS
+        TriggerMode.Binary -> p.binaryLevel
+        TriggerMode.Hybrid -> PLAIN_HIT_LOUDNESS * (1f - blend) + p.binaryLevel * blend
+    }
+    return hit.coerceIn(0.3f, 1f)
+}
+
+/** INTENSITY: the gain, read as what it makes of a plain hit. 0..1. */
+fun boomIntensityOf(p: ProcessingParams): Float = (p.outputGain * plainHit(p) / FULL_DRIVE).coerceIn(0f, 1f)
+
+/** Moves INTENSITY to [value]; FIND BOOM uses it from then on. CEILING still has the last word. */
+fun withBoomIntensity(p: ProcessingParams, value: Float): ProcessingParams {
+    val v = if (value.isFinite()) value.coerceIn(0f, 1f) else DEFAULT_BOOM_INTENSITY
+    return p.copy(outputGain = v * FULL_DRIVE / plainHit(p), boomIntensity = v)
+}
+
 internal data class FrameSample(
     val tMs: Float,
     val bandEnergies: FloatArray,
@@ -383,6 +415,9 @@ class AutoLockSupervisor {
     /** Where INPUT VOLUME sat before the first lock; [revert] returns it there with [snapshot]. */
     var volumeBeforeLock: Float = DEFAULT_STRENGTH_VOLUME
         private set
+    /** The same for the gain, which a lock moves to INTENSITY. */
+    var gainBeforeLock: Float = 1f
+        private set
     var lastReport: LockReport? = null
         private set
 
@@ -446,7 +481,7 @@ class AutoLockSupervisor {
         state = AutoLockState.Idle
         val snap = snapshot ?: return currentParams
         snapshot = null
-        return snap.applyTo(currentParams).copy(mainVolume = volumeBeforeLock)
+        return snap.applyTo(currentParams).copy(mainVolume = volumeBeforeLock, outputGain = gainBeforeLock)
     }
 
     fun keep() {
@@ -565,6 +600,7 @@ class AutoLockSupervisor {
         if (snapshot == null) {
             snapshot = LockParams.capture(params)
             volumeBeforeLock = params.mainVolume
+            gainBeforeLock = params.outputGain
         }
 
         val from = LockParams.capture(params)
@@ -578,7 +614,8 @@ class AutoLockSupervisor {
             frequencyMode = target.frequencyMode,
             triggerMode = target.triggerMode,
             autoGateAmount = target.autoGateAmount,
-            climaxEnabled = false
+            climaxEnabled = false,
+            outputGain = withBoomIntensity(target.applyTo(params), params.boomIntensity).outputGain
         )
         expected = LockParams.capture(committed)
 

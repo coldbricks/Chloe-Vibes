@@ -47,7 +47,7 @@ Consult these before searching blindly. Paths are relative to repo root.
 | FIND BOOM supervisor (desktop) | `src/auto_lock.rs` |
 | FIND BOOM supervisor (Android) | `android/app/src/main/kotlin/com/ashairfoil/chloevibes/audio/AutoLockSupervisor.kt` |
 | Desktop device dispatch + stop schedule | `src/device_dispatch.rs` (the per-device task loop lives in `src/gui.rs`) |
-| Desktop timing test + groove loops | `src/timing_test.rs` |
+| Desktop metronome, timing test + groove loops | `src/timing_test.rs` |
 | Tap tempo | `src/tap_tempo.rs`, `android/app/src/main/kotlin/com/ashairfoil/chloevibes/audio/TapTempo.kt` |
 | ADSR drag editor | `src/adsr_editor.rs`, `android/app/src/main/kotlin/com/ashairfoil/chloevibes/ui/EnvelopeEditor.kt` |
 | Android app state, dead-man watchdog, companion sessions | `android/app/src/main/kotlin/com/ashairfoil/chloevibes/ChloeVibesApplication.kt` |
@@ -199,9 +199,11 @@ These checks must pass before reporting a task as complete.
 
 Update this section as work progresses. It survives compaction because CLAUDE.md is re-injected each turn.
 
-**Current state (2026-12-22):** v1.8.0 is the latest release (tag `v1.8.0`, versionCode 11): FIND BOOM by sound, Input volume as sensitivity, live threshold wave, the Windows cockpit interface (merged from `preview/windows-eicas-20261219`), Quest system audio capture. Owner check on a Domi 2, 2026-09-30 (v1.7.0): tight, good as is. Do not change feel (envelope, slew, prefire, rest floors/curves) without a reported felt problem and a Domi A/B.
+**Current state (2026-12-22):** v1.9.0 is the latest release (tag `v1.9.0`, versionCode 12): sync metronome + Toy later on both clients, INTENSITY beside FIND BOOM. v1.8.0 before it: FIND BOOM by sound, Input volume as sensitivity, live threshold wave, the Windows cockpit interface (merged from `preview/windows-eicas-20261219`), Quest system audio capture. Owner check on a Domi 2, 2026-09-30 (v1.7.0): tight, good as is. Do not change feel (envelope, slew, prefire, rest floors/curves) without a reported felt problem and a Domi A/B.
 **Blocked on:** nothing.
 **Recent changes:**
+- 2026-12-22 (v1.9.0): sync on both clients. Android `audio/ToySync.kt`: `ToyDelay` holds the levels between the engine and the BLE write (`ChloeVibesApplication`), one value per sound route; every stop path goes through `stopMotorsSafely`, which drops what waits. Windows keeps `trim_ms`; the metronome is a sound of `timing_test.rs`. While it runs both play a short calibration pulse (`SyncMetronome.params`, `SyncPulse::hold`) and give the user's settings back after it. Felt difference: none at 0 ms.
+- 2026-12-22 (v1.9.0): INTENSITY beside FIND BOOM (`boom_intensity`, FULL_DRIVE 1.35). Felt difference: a fit starts at 80% and lands harder than in v1.8.0. Domi check owed.
 - 2026-12-22 (v1.8.0): FIND BOOM fits the envelope to the sound behind the LPF / HPF instead of to the tempo, on both clients (`BoomFinder` / `find_boom`, same table of hits tested in both): the threshold goes where the gate opens once per bass hit, A D S R follow how the hit slams and rings. Felt difference: harder hits, real silence between them, no off-beat ticks. Material without a clear bass hit now ends in NO LOCK where it used to lock on something weak. Domi A/B owed.
 - 2026-12-22 (v1.8.0): Input volume moved from strength to trigger sensitivity on both clients, with the same tables and songs tested in `audio.rs` and `EnvelopeProcessorTest.kt`; auto-gate and FIND BOOM work at the preset's own volume; phone slider moved out of INTENSITY into SENSITIVITY. Felt difference: none until the slider is moved; then more or fewer hits at the same strength. Domi check owed.
 - 2026-09-17 (v1.7.0): Android FIND BOOM (`AutoLockSupervisor.kt`, 1.5 s glide, Revert/Keep); perceptual octave folding + beat-grid phase alignment in both BeatDetectors; band-targeted flux in Low/Band/High Pass modes (Full-mode golden unchanged); Meta Quest / Android silent-capture recovery + landscape window; CI drops the broken setup-android action (`bf7448b`).

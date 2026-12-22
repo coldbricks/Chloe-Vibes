@@ -43,9 +43,9 @@ const VALID_ENERGY: f32 = 0.002;
 // ---------------------------------------------------------------------------
 
 /// Every Settings field FIND BOOM is allowed to write — and ONLY those.
-/// strength_volume, output_gain, min_vibe, max_vibe, climax intensity/cycle,
-/// and trim_ms are deliberately absent: the supervisor cannot raise the
-/// user's consent ceiling, only reshape the boom inside it.
+/// strength_volume, min_vibe, max_vibe, climax intensity/cycle, and trim_ms
+/// are deliberately absent: the supervisor cannot raise the user's consent
+/// ceiling, only reshape the boom inside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockParams {
     /// INPUT VOLUME, the trigger's sensitivity. A lock fits `gate_threshold` at
@@ -72,10 +72,12 @@ pub struct LockParams {
     auto_gate_amount: f32,
     climax_mode_enabled: bool,
     current_preset_name: String,
+    /// The gain that lands the hits at INTENSITY. The user may move it on top of a lock.
+    output_gain: f32,
 }
 
 impl LockParams {
-    fn capture(s: &Settings) -> Self {
+    pub(crate) fn capture(s: &Settings) -> Self {
         Self {
             main_volume: s.main_volume,
             frequency_mode: s.frequency_mode,
@@ -98,6 +100,7 @@ impl LockParams {
             auto_gate_amount: s.auto_gate_amount,
             climax_mode_enabled: s.climax_mode_enabled,
             current_preset_name: s.current_preset_name.clone(),
+            output_gain: s.output_gain,
         }
     }
 
@@ -125,6 +128,7 @@ impl LockParams {
         s.auto_gate_amount = self.auto_gate_amount;
         s.climax_mode_enabled = self.climax_mode_enabled;
         s.current_preset_name.clone_from(&self.current_preset_name);
+        s.output_gain = self.output_gain;
     }
 
     fn diverged_from(&self, s: &Settings) -> bool {
@@ -176,8 +180,52 @@ impl LockParams {
             auto_gate_amount: b.auto_gate_amount,
             climax_mode_enabled: b.climax_mode_enabled,
             current_preset_name: b.current_preset_name.clone(),
+            output_gain: b.output_gain,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// INTENSITY -- how hard the hits land
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_BOOM_INTENSITY: f32 = 0.8;
+
+/// What INTENSITY 100% drives a plain hit to. Above full, so the toy's motor is up
+/// before the hit is over.
+const FULL_DRIVE: f32 = 1.35;
+
+/// The loudness share of a plain hit: it is measured as the sound crosses the line,
+/// before its peak.
+const PLAIN_HIT_LOUDNESS: f32 = 0.6;
+
+/// What a plain hit is worth before the gain. The line is left out: moving it moves
+/// no other control.
+fn plain_hit(mode: TriggerMode, binary_level: f32, hybrid_blend: f32) -> f32 {
+    let blend = hybrid_blend.clamp(0.0, 1.0);
+    let hit = match mode {
+        TriggerMode::Dynamic => PLAIN_HIT_LOUDNESS,
+        TriggerMode::Binary => binary_level,
+        TriggerMode::Hybrid => PLAIN_HIT_LOUDNESS * (1.0 - blend) + binary_level * blend,
+    };
+    hit.clamp(0.3, 1.0)
+}
+
+/// INTENSITY: the gain, read as what it makes of a plain hit. 0..1.
+pub fn boom_intensity_of(s: &Settings) -> f32 {
+    (s.output_gain * plain_hit(s.trigger_mode, s.binary_level, s.hybrid_blend) / FULL_DRIVE)
+        .clamp(0.0, 1.0)
+}
+
+/// Moves INTENSITY to `value`; FIND BOOM uses it from then on. CEILING still has the last word.
+pub fn set_boom_intensity(s: &mut Settings, value: f32) {
+    let v = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_BOOM_INTENSITY
+    };
+    s.boom_intensity = v;
+    s.output_gain = v * FULL_DRIVE / plain_hit(s.trigger_mode, s.binary_level, s.hybrid_blend);
 }
 
 /// Human-readable readout of the last successful lock (for the UI).
@@ -287,7 +335,9 @@ impl AutoLock {
     /// the only way a lock outlives the session without the snapshot guard).
     pub fn keep(&mut self, settings: &mut Settings) {
         if let Some(glide) = self.glide.take() {
+            let gain = settings.output_gain;
             glide.to.apply(settings);
+            settings.output_gain = gain;
             settings.sanitize();
         }
         self.cancel();
@@ -540,6 +590,7 @@ impl AutoLock {
         settings.auto_gate_amount = target.auto_gate_amount;
         settings.climax_mode_enabled = false;
         settings.current_preset_name = String::from("Auto Boom");
+        settings.output_gain = target.output_gain;
         settings.sanitize();
         self.expected = Some(LockParams::capture(settings));
         self.glide = Some(Glide {
@@ -566,7 +617,10 @@ impl AutoLock {
         let p = ((now_ms - glide.started_ms) / GLIDE_MS).clamp(0.0, 1.0);
         let eased = p * p * (3.0 - 2.0 * p);
         let current = LockParams::lerp(&glide.from, &glide.to, eased);
+        // INTENSITY may already be moved while the rest still glides.
+        let gain = settings.output_gain;
         current.apply(settings);
+        settings.output_gain = gain;
         settings.sanitize();
         self.expected = Some(LockParams::capture(settings));
         if p >= 1.0 {
@@ -585,6 +639,7 @@ impl AutoLock {
         // The envelope bends S and R by the brightness of the sound; undo that, so the toy
         // gets the fitted curve.
         let bright = ((centroid - 100.0) / 4000.0).clamp(0.0, 1.0);
+        let (binary_level, hybrid_blend) = (0.88, 0.70);
         LockParams {
             main_volume: if settings.main_volume > 0.0 {
                 settings.strength_volume
@@ -594,8 +649,8 @@ impl AutoLock {
             frequency_mode: mode,
             target_frequency: hz,
             trigger_mode: TriggerMode::Hybrid,
-            binary_level: 0.88,
-            hybrid_blend: 0.70,
+            binary_level,
+            hybrid_blend,
             threshold_knee: 0.15,
             dynamic_curve: 1.15,
             attack_ms: boom.attack_ms,
@@ -611,6 +666,8 @@ impl AutoLock {
             auto_gate_amount: 0.0,
             climax_mode_enabled: false,
             current_preset_name: String::from("Auto Boom"),
+            output_gain: settings.boom_intensity * FULL_DRIVE
+                / plain_hit(TriggerMode::Hybrid, binary_level, hybrid_blend),
         }
     }
 }
@@ -1289,17 +1346,57 @@ mod tests {
             bass(t, 400.0, 200.0)
         });
         assert!(al.is_locked());
-        // Consent ceiling: strength volume / gain / range / climax intensity untouched.
+        // Consent ceiling: strength volume / range / climax intensity untouched.
         assert_eq!(probe.strength_volume, 2.345);
         // INPUT VOLUME is sensitivity only: it goes where the gate was fitted.
         assert_eq!(probe.main_volume, 2.345);
-        assert_eq!(probe.output_gain, 0.777);
+        // The gain lands the hits at INTENSITY, and revert brings the user's own back.
+        assert!((boom_intensity_of(&probe) - DEFAULT_BOOM_INTENSITY).abs() < 0.01);
         assert_eq!(probe.min_vibe, 0.111);
         assert_eq!(probe.max_vibe, 0.888);
         assert_eq!(probe.climax_intensity, 0.321);
         // Boom path forces climax off; gate is fitted (not frozen).
         assert!(!probe.climax_mode_enabled);
         assert!(probe.gate_threshold > 0.0);
+        al.revert(&mut probe);
+        assert_eq!(probe.output_gain, 0.777);
+    }
+
+    #[test]
+    fn intensity_is_the_gain_and_moving_it_keeps_the_lock() {
+        for mode in [
+            TriggerMode::Dynamic,
+            TriggerMode::Binary,
+            TriggerMode::Hybrid,
+        ] {
+            for value in [0.0, 0.25, 0.8, 1.0] {
+                let mut s = Settings {
+                    trigger_mode: mode,
+                    ..Default::default()
+                };
+                set_boom_intensity(&mut s, value);
+                assert!(
+                    (boom_intensity_of(&s) - value).abs() < 1e-4,
+                    "{mode:?} {value}"
+                );
+                assert_eq!(s.boom_intensity, value);
+            }
+        }
+        let (mut al, mut settings, now) = run_synthetic_session(500.0, 240.0);
+        assert!(al.is_locked());
+        set_boom_intensity(&mut settings, 0.4);
+        feed(&mut al, &mut settings, now, now + 2_000.0, |t| {
+            bass(t, 500.0, 240.0)
+        });
+        assert!(al.is_locked());
+        assert!((boom_intensity_of(&settings) - 0.4).abs() < 1e-3);
+        // The next lock keeps what was set.
+        let start = Settings {
+            boom_intensity: 0.4,
+            ..Default::default()
+        };
+        let again = run_synthetic_from_settings(500.0, 240.0, start).1;
+        assert!((boom_intensity_of(&again) - 0.4).abs() < 0.01);
     }
 
     #[test]
@@ -1497,13 +1594,19 @@ mod tests {
         let target = LockParams::capture(&settings);
         let original = al.pre_lock_snapshot().unwrap();
         original.apply(&mut settings);
+        // The gain switched when the glide began; INTENSITY may have moved it since.
+        settings.output_gain = 0.9;
         al.glide = Some(Glide {
             started_ms: now,
             from: original,
             to: target.clone(),
         });
         al.keep(&mut settings);
-        assert_eq!(LockParams::capture(&settings), target);
+        let kept = LockParams {
+            output_gain: 0.9,
+            ..target
+        };
+        assert_eq!(LockParams::capture(&settings), kept);
         assert!(al.glide.is_none());
         assert!(!al.can_revert());
     }

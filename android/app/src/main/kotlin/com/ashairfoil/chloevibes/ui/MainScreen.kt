@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import com.ashairfoil.chloevibes.audio.BAND_NAMES
 import com.ashairfoil.chloevibes.audio.AudioSourceMode
 import com.ashairfoil.chloevibes.audio.ClimaxPattern
+import com.ashairfoil.chloevibes.audio.DEFAULT_BOOM_INTENSITY
 import com.ashairfoil.chloevibes.audio.EnvelopeState
 import com.ashairfoil.chloevibes.audio.AutoLockState
 import com.ashairfoil.chloevibes.audio.FrequencyMode
@@ -97,8 +98,12 @@ import com.ashairfoil.chloevibes.audio.NUM_BANDS
 import com.ashairfoil.chloevibes.audio.Preset
 import com.ashairfoil.chloevibes.audio.PresetCategory
 import com.ashairfoil.chloevibes.audio.SignalTrace
+import com.ashairfoil.chloevibes.audio.SoundRoute
+import com.ashairfoil.chloevibes.audio.ToyDelay
 import com.ashairfoil.chloevibes.audio.TriggerMode
+import com.ashairfoil.chloevibes.audio.boomIntensityOf
 import com.ashairfoil.chloevibes.audio.presetsInCategory
+import com.ashairfoil.chloevibes.audio.withBoomIntensity
 import com.ashairfoil.chloevibes.device.BleDeviceInfo
 import com.ashairfoil.chloevibes.device.ConnectionState
 import com.ashairfoil.chloevibes.device.LovenseProtocol
@@ -149,6 +154,7 @@ class MainScreenState {
     var minVibe by mutableFloatStateOf(0f)
     var maxVibe by mutableFloatStateOf(1f)
     var outputGain by mutableFloatStateOf(1f)
+    var boomIntensity by mutableFloatStateOf(DEFAULT_BOOM_INTENSITY)
     var outputSlewMs by mutableFloatStateOf(42f)
 
     // Climax
@@ -194,6 +200,11 @@ class MainScreenState {
     var autoLockCanRevert by mutableStateOf(false)
     var autoLockButtonLabel by mutableStateOf("FIND BOOM")
 
+    // SYNC: how long the toy waits for the sound, remembered for each sound route
+    var toyLaterMs by mutableIntStateOf(0)
+    var soundRoute by mutableStateOf(SoundRoute.Speaker)
+    var metronomeOn by mutableStateOf(false)
+
     fun syncFromParams(p: ProcessingParams) {
         mainVolume = p.mainVolume
         frequencyMode = p.frequencyMode
@@ -214,7 +225,22 @@ class MainScreenState {
         decayCurve = p.decayCurve
         releaseCurve = p.releaseCurve
         outputSlewMs = p.outputSlewMs
+        outputGain = p.outputGain
+        boomIntensity = p.boomIntensity
         climaxEnabled = p.climaxEnabled
+    }
+
+    private fun hit() = ProcessingParams(
+        triggerMode = triggerMode, binaryLevel = binaryLevel, hybridBlend = hybridBlend, outputGain = outputGain
+    )
+
+    /** INTENSITY: how hard a hit lands, 0..1. It is the gain, read as what it makes of a hit. */
+    val intensity: Float get() = boomIntensityOf(hit())
+
+    fun moveIntensity(value: Float) {
+        val p = withBoomIntensity(hit(), value)
+        outputGain = p.outputGain
+        boomIntensity = p.boomIntensity
     }
 
     fun applyPreset(preset: Preset) {
@@ -272,6 +298,8 @@ fun MainScreen(
     onAutoLockClick: () -> Unit = {},
     onAutoLockRevert: () -> Unit = {},
     onAutoLockKeep: () -> Unit = {},
+    onToyLaterChange: (Int) -> Unit = {},
+    onMetronomeClick: () -> Unit = {},
     onParameterChanged: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -447,6 +475,8 @@ fun MainScreen(
                 buttonLabel = state.autoLockButtonLabel,
                 reportLine = state.autoLockReport,
                 canRevert = state.autoLockCanRevert,
+                intensity = state.intensity,
+                onIntensityChange = { state.moveIntensity(it); onParameterChanged() },
                 onButtonClick = onAutoLockClick,
                 onRevertClick = onAutoLockRevert,
                 onKeepClick = onAutoLockKeep
@@ -499,6 +529,16 @@ fun MainScreen(
                     state.selectedPresetName = "Custom"
                     onParameterChanged()
                 }
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+            SectionHeader("SYNC")
+            SyncCard(
+                toyLaterMs = state.toyLaterMs,
+                route = state.soundRoute,
+                metronomeOn = state.metronomeOn,
+                onToyLaterChange = onToyLaterChange,
+                onMetronomeClick = onMetronomeClick
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -1471,6 +1511,8 @@ fun FindBoomCard(
     buttonLabel: String,
     reportLine: String?,
     canRevert: Boolean,
+    intensity: Float,
+    onIntensityChange: (Float) -> Unit,
     onButtonClick: () -> Unit,
     onRevertClick: () -> Unit,
     onKeepClick: () -> Unit
@@ -1539,6 +1581,10 @@ fun FindBoomCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            LabeledSlider("Intensity", intensity * 100f, 0f, 100f, "%.0f%%", ChloeColors.Pink) {
+                onIntensityChange(it / 100f)
+            }
+
             if (reportLine != null) {
                 Text(
                     text = reportLine,
@@ -1557,6 +1603,67 @@ fun FindBoomCard(
                     fontSize = 11.sp
                 )
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sync: the toy waits for the sound, a metronome to set it by
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun SyncCard(
+    toyLaterMs: Int,
+    route: SoundRoute,
+    metronomeOn: Boolean,
+    onToyLaterChange: (Int) -> Unit,
+    onMetronomeClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = ChloeColors.SurfaceVariant)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onMetronomeClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (metronomeOn) ChloeColors.Teal else ChloeColors.Purple,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(if (metronomeOn) "STOP METRONOME" else "METRONOME", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+                Text(
+                    if (metronomeOn) "120 BPM · one boop, one pulse" else "Hear it, feel it, line them up",
+                    color = ChloeColors.OnSurfaceDim,
+                    fontSize = 12.sp
+                )
+            }
+            LabeledSlider("Toy later", toyLaterMs.toFloat(), 0f, ToyDelay.MAX_MS.toFloat(), "%.0f ms", ChloeColors.Teal, large = true) {
+                onToyLaterChange(ToyDelay.snap(it))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                for (step in listOf(-ToyDelay.STEP_MS, ToyDelay.STEP_MS)) {
+                    TextButton(onClick = { onToyLaterChange(ToyDelay.snap((toyLaterMs + step).toFloat())) }) {
+                        Text("%+d ms".format(step), color = ChloeColors.Teal, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text("Saved for ${route.label}", color = ChloeColors.OnSurfaceDim, fontSize = 12.sp)
+            }
+            Text(
+                "Do you feel it before you hear it? Turn it up until they land together. Bluetooth headphones " +
+                    "often need 150 to 250 ms. If you feel it after you hear it, leave it at 0: ChloeVibes hears " +
+                    "your music live, so the toy can wait for the sound but not start ahead of it.",
+                color = ChloeColors.OnSurfaceDim,
+                fontSize = 11.sp
+            )
         }
     }
 }

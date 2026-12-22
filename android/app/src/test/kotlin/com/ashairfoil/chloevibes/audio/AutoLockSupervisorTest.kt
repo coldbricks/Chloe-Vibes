@@ -196,6 +196,36 @@ class AutoLockSupervisorTest {
         assertEquals(3.3f, params.mainVolume)
     }
 
+    /** INTENSITY is where the hits land, whatever the gain was; revert brings the gain back. */
+    @Test
+    fun `a lock lands the hits at intensity and revert returns the gain`() {
+        for (gain in listOf(0.2f, 1f, 6f)) {
+            val (supervisor, params) = lockFrom(ProcessingParams().copy(outputGain = gain))
+            assertTrue(supervisor.isLocked())
+            assertEquals(DEFAULT_BOOM_INTENSITY, boomIntensityOf(params), 0.01f, "80 percent out of the box")
+            assertTrue(plainHit(params) * params.outputGain >= 1f, "a plain hit reaches full")
+            // Moving INTENSITY keeps the lock and the way back.
+            val softer = supervisor.update(7540f, withBoomIntensity(params, 0.4f))
+            assertTrue(supervisor.isLocked())
+            assertEquals(0.4f, boomIntensityOf(softer), 1e-4f)
+            assertEquals(gain, supervisor.revert(softer).outputGain)
+        }
+        val (_, own) = lockFrom(withBoomIntensity(ProcessingParams(), 0.35f))
+        assertEquals(0.35f, boomIntensityOf(own), 0.01f, "the next lock keeps what was set")
+    }
+
+    @Test
+    fun `intensity is the gain and nothing else`() {
+        for (mode in TriggerMode.entries) for (value in listOf(0f, 0.25f, 0.8f, 1f)) {
+            val p = ProcessingParams().copy(triggerMode = mode)
+            val set = withBoomIntensity(p, value)
+            assertEquals(value, boomIntensityOf(set), 1e-4f, "$mode")
+            assertEquals(p.copy(outputGain = set.outputGain, boomIntensity = value), set)
+            assertEquals(boomIntensityOf(set), boomIntensityOf(set.copy(gateThreshold = 0.9f)), "moving the line moves no other control")
+        }
+        assertEquals(DEFAULT_BOOM_INTENSITY, boomIntensityOf(withBoomIntensity(ProcessingParams(), Float.NaN)), 1e-4f, "nonsense falls back")
+    }
+
     @Test
     fun `manual knob tweak dissolves lock safely`() {
         val (supervisor, tuned) = lockFrom(ProcessingParams())

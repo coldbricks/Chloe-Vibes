@@ -42,7 +42,7 @@ use crate::{
         SharedSpectralData, SpectralAnalyzer, SpectralData, TriggerMode, BAND_NAMES,
     },
     audio_source::{AudioSource, AudioSources},
-    auto_lock::{AutoLock, AutoLockState},
+    auto_lock::{self, AutoLock, AutoLockState},
     capture_frames::{CaptureActivity, CaptureFrames},
     device_dispatch::{
         actuator_output, DeviceDispatchSchedule, DeviceDispatchState, DeviceOutput, OutputFrame,
@@ -452,6 +452,8 @@ struct GuiApp {
     show_settings: bool,
     show_timing_test: bool,
     timing_test: crate::timing_test::TimingTest,
+    /// The user's own sound settings while the metronome runs with its short pulse.
+    sync_pulse: Option<crate::timing_test::SyncPulse>,
     tap_tempo: crate::tap_tempo::TapTempo,
 
     // Processing state
@@ -1238,6 +1240,23 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 impl GuiApp {
+    /// While the metronome runs the toy plays its short pulse; the user's own settings come back
+    /// with the end of the sound. The delay and the ceiling set meanwhile stay.
+    fn follow_metronome(&mut self) {
+        use crate::timing_test::SyncPulse;
+        if self.timing_test.metronome_running() {
+            if self.sync_pulse.is_none() {
+                // A finished FIND BOOM is the user's sound now, and must not tune itself to the boop.
+                self.auto_lock.keep(&mut self.settings);
+                self.sync_pulse = Some(SyncPulse::begin(&mut self.settings));
+            }
+            self.auto_lock.cancel();
+            SyncPulse::hold(&mut self.settings);
+        } else if let Some(pulse) = self.sync_pulse.take() {
+            pulse.give_back(&mut self.settings);
+        }
+    }
+
     fn reset_audio_response(&mut self) {
         self.gate = Gate::new();
         self.beat_detector = BeatDetector::new();
@@ -1425,6 +1444,7 @@ impl GuiApp {
             show_settings: false,
             show_timing_test: false,
             timing_test: crate::timing_test::TimingTest::default(),
+            sync_pulse: None,
             tap_tempo: crate::tap_tempo::TapTempo::default(),
             settings,
             vibration_level: 0.0,
@@ -1512,7 +1532,12 @@ impl eframe::App for GuiApp {
         // Persistence guard: never let auto-save persist an active Auto-Lock.
         // A crash or quit mid-lock must not silently replace the user's tuned
         // settings, so the pre-lock values are swapped in for the write.
-        if let Some(snapshot) = self.auto_lock.pre_lock_snapshot() {
+        if let Some(pulse) = &self.sync_pulse {
+            // The same guard for the metronome's borrowed pulse.
+            pulse.give_back(&mut self.settings);
+            self.settings.save(storage);
+            crate::timing_test::SyncPulse::hold(&mut self.settings);
+        } else if let Some(snapshot) = self.auto_lock.pre_lock_snapshot() {
             let live = self.auto_lock.live_params(&self.settings);
             snapshot.apply(&mut self.settings);
             self.settings.save(storage);
@@ -1765,7 +1790,7 @@ impl eframe::App for GuiApp {
                             }
                         }
 
-                        if ui.add_sized([90.0, 28.0], Button::new("Timing test")).clicked() {
+                        if ui.add_sized([90.0, 28.0], Button::new("Metronome")).on_hover_text("Line the toy up with the sound").clicked() {
                             self.show_timing_test = true;
                         }
                         if ui.add_sized([74.0, 28.0], Button::new("Settings")).clicked() {
@@ -1906,6 +1931,28 @@ impl eframe::App for GuiApp {
                             if ui.small_button("Keep").clicked() {
                                 self.auto_lock.keep(&mut self.settings);
                             }
+                        }
+                        let mut percent =
+                            auto_lock::boom_intensity_of(&self.settings) * 100.0;
+                        let intensity = ui
+                            .add(
+                                Slider::new(&mut percent, 0.0..=100.0)
+                                    .fixed_decimals(0)
+                                    .suffix("%")
+                                    .text("Intensity"),
+                            )
+                            .on_hover_text(
+                                "How hard the hits land. FIND BOOM starts at 80% and then keeps\n\
+                                 your setting. Double-click for 80%.",
+                            );
+                        if intensity.changed() {
+                            auto_lock::set_boom_intensity(&mut self.settings, percent / 100.0);
+                        }
+                        if intensity.double_clicked() {
+                            auto_lock::set_boom_intensity(
+                                &mut self.settings,
+                                auto_lock::DEFAULT_BOOM_INTENSITY,
+                            );
                         }
                     }
 
@@ -4523,6 +4570,7 @@ impl eframe::App for GuiApp {
             self.vibration_level,
             self.capture_active.load(Ordering::Acquire),
         );
+        self.follow_metronome();
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 }
@@ -5357,7 +5405,7 @@ fn sanitize_unit(value: f32) -> f32 {
     }
 }
 
-fn normalize_capture_energy(value: f32) -> f32 {
+pub(crate) fn normalize_capture_energy(value: f32) -> f32 {
     // Gentler normalization that preserves dynamic range.
     // Old: value*10 then pow(0.75) — anything above 0.1 saturated, killing dynamics.
     // New: value*6 then pow(0.65) — broader usable range before saturation,

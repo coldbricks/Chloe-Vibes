@@ -12,6 +12,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -30,6 +33,7 @@ import com.ashairfoil.chloevibes.audio.AudioSourceMode
 import com.ashairfoil.chloevibes.audio.AutoLockState
 import com.ashairfoil.chloevibes.audio.EnvelopeState
 import com.ashairfoil.chloevibes.audio.NUM_BANDS
+import com.ashairfoil.chloevibes.audio.SyncMetronome
 import com.ashairfoil.chloevibes.audio.findPreset
 import com.ashairfoil.chloevibes.device.BleDeviceInfo
 import com.ashairfoil.chloevibes.device.BleDeviceManager
@@ -47,11 +51,31 @@ class MainActivity : ComponentActivity() {
     private val discoveredDevices = mutableStateListOf<BleDeviceInfo>()
     private var requiresPlaybackCapture = false
     private var pendingAutoLockAfterStart = false
+    private var pendingMetronomeAfterStart = false
+    private val metronome = SyncMetronome()
+    /** The metronome started the listening itself, so its end is the end of that too. */
+    private var metronomeStartedCapture = false
+    /** Other players pause while the metronome runs and go on after it. */
+    private val metronomeFocus by lazy {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener({ change -> if (change < 0) stopMetronome() }, handler)
+            .build()
+    }
     private var pendingConnectAddress: String? = null
 
     // UI update runnable (~30Hz)
     private val uiUpdateRunnable = object : Runnable {
         override fun run() {
+            if (metronome.isPlaying && !audioCaptureManager.isRunning) stopMetronome()
+            uiState.metronomeOn = metronome.isPlaying
+            uiState.soundRoute = chloeVibesApplication.soundRoute
+            uiState.toyLaterMs = chloeVibesApplication.toyLaterMs
             uiState.isCapturing = audioCaptureManager.isRunning
             uiState.hasRecentAudio = audioCaptureManager.hasRecentInput
             uiState.captureStatus = audioCaptureManager.captureStatus
@@ -73,7 +97,7 @@ class MainActivity : ComponentActivity() {
                 uiState.climaxPhase = state.lastClimaxPhase
                 uiState.traceFrames = state.trace.copyTo(uiState.traceLevels, uiState.traceHits)
 
-                if (supervisor.isLocked() || supervisor.state is AutoLockState.Listening) {
+                if (!metronome.isPlaying && (supervisor.isLocked() || supervisor.state is AutoLockState.Listening)) {
                     if (supervisor.isLocked()) {
                         uiState.selectedPresetName = "Auto Boom"
                     }
@@ -98,7 +122,7 @@ class MainActivity : ComponentActivity() {
         if (audioGranted) {
             beginSelectedCapture()
         } else {
-            pendingAutoLockAfterStart = false
+            forgetPendingStart()
         }
     }
 
@@ -110,7 +134,7 @@ class MainActivity : ComponentActivity() {
             syncParamsToCapture()
             AudioCaptureService.startMediaProjectionCapture(this, result.resultCode, data)
         } else {
-            pendingAutoLockAfterStart = false
+            forgetPendingStart()
             uiState.safetyMessage = "Grant audio capture permission to hear VLC, Poweramp, or Browser."
         }
     }
@@ -184,12 +208,9 @@ class MainActivity : ComponentActivity() {
             if (capturing) {
                 uiState.watchdogTripped = false
                 uiState.safetyMessage = null
-                if (pendingAutoLockAfterStart) {
-                    pendingAutoLockAfterStart = false
-                    audioCaptureManager.onAutoLockButton()
-                }
+                runPendingStart()
             } else {
-                pendingAutoLockAfterStart = false
+                forgetPendingStart()
                 val safety = chloeVibesApplication.currentSafetyUiState()
                 uiState.watchdogTripped = safety.watchdogTripped
                 uiState.safetyMessage = safety.message
@@ -210,6 +231,9 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     state = uiState,
                     onPresetSelected = { preset ->
+                        // A gain that only FIND BOOM set goes with its lock.
+                        val lock = audioCaptureManager.autoLock
+                        if (lock.isLocked()) uiState.outputGain = lock.gainBeforeLock
                         uiState.applyPreset(preset)
                         audioCaptureManager.applyPreset(preset)
                         syncParamsToCapture()
@@ -228,7 +252,23 @@ class MainActivity : ComponentActivity() {
                         uiState.climaxPhase = 0f
                     },
                     discoveredDevices = discoveredDevices,
+                    onToyLaterChange = { ms ->
+                        chloeVibesApplication.setToyLater(ms)
+                        uiState.toyLaterMs = chloeVibesApplication.toyLaterMs
+                    },
+                    onMetronomeClick = {
+                        if (metronome.isPlaying) {
+                            stopMetronome()
+                        } else if (uiState.isCapturing) {
+                            startMetronome()
+                        } else {
+                            pendingMetronomeAfterStart = true
+                            requestPermissionsAndStart()
+                        }
+                    },
                     onAutoLockClick = {
+                        // FIND BOOM listens to the music, never to the boop.
+                        if (metronome.isPlaying) stopMetronome()
                         if (!uiState.isCapturing) {
                             pendingAutoLockAfterStart = true
                             requestPermissionsAndStart()
@@ -259,6 +299,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         handler.removeCallbacks(uiUpdateRunnable)
+        stopMetronome()
         super.onStop()
     }
 
@@ -332,12 +373,9 @@ class MainActivity : ComponentActivity() {
             // Successful re-arm clears a prior dead-man banner.
             uiState.watchdogTripped = false
             uiState.safetyMessage = null
-            if (pendingAutoLockAfterStart) {
-                pendingAutoLockAfterStart = false
-                audioCaptureManager.onAutoLockButton()
-            }
+            runPendingStart()
         } else {
-            pendingAutoLockAfterStart = false
+            forgetPendingStart()
             val safety = chloeVibesApplication.currentSafetyUiState()
             uiState.watchdogTripped = safety.watchdogTripped
             uiState.safetyMessage = safety.message
@@ -345,7 +383,62 @@ class MainActivity : ComponentActivity() {
         applyKeepScreenOn(uiState.isCapturing)
     }
 
+    private fun forgetPendingStart() {
+        pendingAutoLockAfterStart = false
+        pendingMetronomeAfterStart = false
+    }
+
+    /** What the button that started the listening was for. */
+    private fun runPendingStart() {
+        val findBoom = pendingAutoLockAfterStart
+        val boop = pendingMetronomeAfterStart
+        forgetPendingStart()
+        if (findBoom) audioCaptureManager.onAutoLockButton()
+        if (boop) {
+            startMetronome()
+            metronomeStartedCapture = metronome.isPlaying
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // SYNC metronome
+    // -----------------------------------------------------------------------
+
+    private fun startMetronome() {
+        val lock = audioCaptureManager.autoLock
+        if (lock.isLocked()) {
+            // The tuned sound is the user's own now: it comes back when the metronome ends.
+            uiState.syncFromParams(audioCaptureManager.currentParams)
+            lock.keep()
+        } else if (lock.isListening()) {
+            lock.cancel()
+        }
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (audio.requestAudioFocus(metronomeFocus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED || !metronome.start()) {
+            audio.abandonAudioFocusRequest(metronomeFocus)
+            uiState.safetyMessage = "The metronome could not play. Another app is using the sound."
+            return
+        }
+        metronomeStartedCapture = false
+        uiState.metronomeOn = true
+        syncParamsToCapture()
+    }
+
+    private fun stopMetronome() {
+        if (!metronome.isPlaying) return
+        metronome.stop()
+        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).abandonAudioFocusRequest(metronomeFocus)
+        uiState.metronomeOn = false
+        syncParamsToCapture()
+        if (metronomeStartedCapture) {
+            metronomeStartedCapture = false
+            stopCapture()
+        }
+    }
+
     private fun stopCapture() {
+        metronomeStartedCapture = false
+        stopMetronome()
         chloeVibesApplication.stopAudioCapture()
         uiState.isCapturing = false
         uiState.currentOutput = 0f
@@ -359,6 +452,8 @@ class MainActivity : ComponentActivity() {
     /** Sticky safety rail: zero motors + stop audio capture if it owns output. */
     private fun emergencyStopAll() {
         chloeVibesApplication.emergencyStopAll()
+        metronomeStartedCapture = false
+        stopMetronome()
         uiState.isCapturing = false
         uiState.currentOutput = 0f
         uiState.gateOpen = false
@@ -405,6 +500,7 @@ class MainActivity : ComponentActivity() {
             minVibe = uiState.minVibe
             maxVibe = uiState.maxVibe
             outputGain = uiState.outputGain
+            boomIntensity = uiState.boomIntensity
             outputSlewMs = uiState.outputSlewMs
             climaxEnabled = uiState.climaxEnabled
             climaxIntensity = uiState.climaxIntensity
@@ -414,6 +510,7 @@ class MainActivity : ComponentActivity() {
             climaxSurgeBoost = uiState.climaxSurgeBoost
             climaxPulseDepth = uiState.climaxPulseDepth
             climaxPattern = uiState.climaxPattern
+            if (metronome.isPlaying) currentParams = SyncMetronome.params(currentParams)
         }
     }
 

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/coldbricks/Chloe-Vibes/releases/latest">What's new in v1.8.0</a>
+  <a href="https://github.com/coldbricks/Chloe-Vibes/releases/latest">What's new in v1.9.0</a>
   &nbsp; · &nbsp;
   <a href="docs/TECHNICAL_REFERENCE.md">Guide &amp; technical reference</a>
   &nbsp; · &nbsp;
@@ -43,11 +43,13 @@ Start with one of **33 presets**, or press **FIND BOOM** to fit a response to th
 | **Audio** | Follow Windows default or choose speakers/headphones; reconnect automatically | Choose system audio or microphone |
 | **Devices** | Supported vibration and oscillation devices through Buttplug / Intiface | Direct Lovense Bluetooth connection |
 | **Tempo** | Tap four beats or use automatic detection | Tap four beats or use automatic detection |
-| **Timing test** | Tone, sweep, Wet Floor Bass, Tile Room Throb, How Long You Last | Use a playback app as the audio source |
+| **Sync** | Metronome + **Toy later**, 0 to 500 ms; test grooves and tones | Metronome + **Toy later**, 0 to 500 ms, saved for Bluetooth and speaker separately |
 | **Start simply** | Presets + FIND BOOM | Presets + FIND BOOM + Simple controls |
 | **Shape a pulse** | Drag the envelope; expand full tuning | Touch and drag the envelope; switch to Full controls |
 
-**New in 1.8.0:** **FIND BOOM** tunes to the *sound* of the bass, not the tempo: it sets the threshold so only the bass hits get over, and fits attack, decay, sustain and release to how they slam and ring. **Input volume** is now pure sensitivity and never changes how hard a hit lands. A **live wave** moves behind the threshold, on both apps. **Windows** gets a new cockpit interface with a light theme, and **Quest headsets** hear their own system audio. [Release details](https://github.com/coldbricks/Chloe-Vibes/releases/tag/v1.8.0).
+**New in 1.9.0:** a **metronome** and a **Toy later** control on both apps line the toy up with Bluetooth headphones, and **Intensity** beside FIND BOOM sets how hard the hits land. [Release details](https://github.com/coldbricks/Chloe-Vibes/releases/tag/v1.9.0).
+
+**In 1.8.0:** **FIND BOOM** tunes to the *sound* of the bass, not the tempo: it sets the threshold so only the bass hits get over, and fits attack, decay, sustain and release to how they slam and ring. **Input volume** is now pure sensitivity and never changes how hard a hit lands. A **live wave** moves behind the threshold, on both apps. **Windows** gets a new cockpit interface with a light theme, and **Quest headsets** hear their own system audio. [Release details](https://github.com/coldbricks/Chloe-Vibes/releases/tag/v1.8.0).
 
 <details>
 <summary>See the Android touch editor</summary>

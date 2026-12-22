@@ -121,7 +121,9 @@ data class ProcessingParams(
     val climaxPulseDepth: Float = 0.18f,
     val climaxPattern: ClimaxPattern = ClimaxPattern.Wave,
     /** The volume the strength is measured at: the preset's own. The slider never moves it ([forkInput]). */
-    val strengthVolume: Float = mainVolume
+    val strengthVolume: Float = mainVolume,
+    /** INTENSITY as last set: where FIND BOOM puts the gain ([withBoomIntensity]). */
+    val boomIntensity: Float = DEFAULT_BOOM_INTENSITY
 )
 
 // ---------------------------------------------------------------------------
@@ -254,6 +256,9 @@ class AudioCaptureManager(private val context: Context) {
     var maxVibe: Float
         get() = paramsRef.get().maxVibe
         set(v) { paramsRef.updateAndGet { it.copy(maxVibe = v) } }
+    var boomIntensity: Float
+        get() = paramsRef.get().boomIntensity
+        set(v) { paramsRef.updateAndGet { it.copy(boomIntensity = v) } }
     var outputGain: Float
         get() = paramsRef.get().outputGain
         set(v) { paramsRef.updateAndGet { it.copy(outputGain = v) } }
@@ -368,7 +373,9 @@ class AudioCaptureManager(private val context: Context) {
         autoLock.onButton(nowMs)
     }
 
-    val currentParams: ProcessingParams get() = paramsRef.get()
+    var currentParams: ProcessingParams
+        get() = paramsRef.get()
+        set(v) { paramsRef.set(v) }
 
     /**
      * Start audio capture and processing.
