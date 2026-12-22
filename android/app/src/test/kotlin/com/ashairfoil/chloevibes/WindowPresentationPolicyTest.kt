@@ -17,6 +17,7 @@ class WindowPresentationPolicyTest {
             setOf("horizonos.software.horizon_os", "oculus.hardware.standalone_vr"),
         )) {
             assertTrue(WindowPresentationPolicy.prefersLandscape(features::contains))
+            assertTrue(WindowPresentationPolicy.requiresPlaybackCaptureForSystemAudio(features::contains))
         }
     }
 
@@ -27,6 +28,7 @@ class WindowPresentationPolicyTest {
             setOf("android.software.leanback", "android.hardware.vr.high_performance"),
         )) {
             assertFalse(WindowPresentationPolicy.prefersLandscape(features::contains))
+            assertFalse(WindowPresentationPolicy.requiresPlaybackCaptureForSystemAudio(features::contains))
         }
     }
 
@@ -52,5 +54,20 @@ class WindowPresentationPolicyTest {
         assertEquals("720dp", layout.getAttributeNS(android, "defaultHeight"))
         val handled = activity.getAttributeNS(android, "configChanges").split("|")
         assertTrue(handled.containsAll(listOf("orientation", "screenSize", "smallestScreenSize")))
+
+        val services = document.getElementsByTagName("service")
+        val captureService = (0 until services.length)
+            .map { services.item(it) as Element }
+            .single { it.getAttributeNS(android, "name") == ".AudioCaptureService" }
+        assertEquals("false", captureService.getAttributeNS(android, "exported"))
+        val fgTypes = captureService.getAttributeNS(android, "foregroundServiceType").split("|")
+        assertTrue(fgTypes.containsAll(listOf("mediaProjection", "microphone")))
+
+        val permissions = document.getElementsByTagName("uses-permission")
+        val declaredPerms = (0 until permissions.length)
+            .map { (permissions.item(it) as Element).getAttributeNS(android, "name") }
+            .toSet()
+        assertTrue(declaredPerms.contains("android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"))
+        assertTrue(declaredPerms.contains("android.permission.FOREGROUND_SERVICE_MICROPHONE"))
     }
 }

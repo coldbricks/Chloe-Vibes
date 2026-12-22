@@ -137,6 +137,35 @@ class BleDeviceManager(private val context: Context) {
     @Volatile private var reconnectAttempts = 0
     private val reconnectRunnable = Runnable { attemptReconnect() }
 
+    // Remembered last user-chosen toy across app closes so the UI can offer a
+    // one-tap Reconnect button (never auto-connects silently without user tap).
+    private val devicePrefs = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()
+    @Volatile var rememberedDeviceAddress: String? = devicePrefs?.getString(KEY_LAST_ADDRESS, null)
+        private set
+    @Volatile var rememberedDeviceName: String? = devicePrefs?.getString(KEY_LAST_NAME, null)
+        private set
+
+    private fun rememberDevice(address: String, name: String?) {
+        val cleanName = name?.takeIf { it.isNotBlank() }
+        val changed = rememberedDeviceAddress != address
+        rememberedDeviceAddress = address
+        if (cleanName != null) {
+            rememberedDeviceName = cleanName
+        } else if (changed) {
+            rememberedDeviceName = null
+        }
+        runCatching {
+            devicePrefs?.edit()?.apply {
+                putString(KEY_LAST_ADDRESS, address)
+                if (cleanName != null) putString(KEY_LAST_NAME, cleanName)
+                else if (changed) remove(KEY_LAST_NAME)
+                apply()
+            }
+        }
+    }
+
     // Callbacks
     var onDeviceDiscovered: ((BleDeviceInfo) -> Unit)? = null
     var onConnectionStateChanged: ((ConnectionState) -> Unit)? = null
@@ -180,6 +209,9 @@ class BleDeviceManager(private val context: Context) {
         private const val MAX_RECONNECT_ATTEMPTS = 6
         private const val RECONNECT_BASE_DELAY_MS = 600L
         private const val RECONNECT_MAX_DELAY_MS = 8_000L
+        private const val PREFS_NAME = "chloevibes_ble"
+        private const val KEY_LAST_ADDRESS = "last_device_address"
+        private const val KEY_LAST_NAME = "last_device_name"
 
         // Lovense DeviceType identifiers (the code before the first ':' in the
         // "<code>:<fw>:<mac>" reply) with two INDEPENDENT vibration motors that
@@ -282,6 +314,9 @@ class BleDeviceManager(private val context: Context) {
             userRequestedDisconnect = false
             reconnectAttempts = 0
             lastConnectAddress = address
+            val knownName = discoveredDevices[address]?.name
+                ?: runCatching { bluetoothAdapter?.getRemoteDevice(address)?.name }.getOrNull()
+            rememberDevice(address, knownName)
             return connectInternal(address)
         }
     }
@@ -459,6 +494,7 @@ class BleDeviceManager(private val context: Context) {
                         Log.d("ChloeVibes", "BLE connected to: ${gatt.device.name ?: gatt.device.address}")
                         connectionState = ConnectionState.Connected
                         connectedDeviceName = gatt.device.name
+                        rememberDevice(gatt.device.address, gatt.device.name)
                         // Refresh provisional feel once the stack exposes the name
                         // (often null at connectInternal time).
                         gatt.device.name?.let { name ->

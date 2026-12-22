@@ -91,6 +91,20 @@ class Gate {
             optimalThreshold = 0.2f
         }
 
+        // Hard endpoint guarantees:
+        // - 100% threshold (>= 0.999) is unconditionally closed (nothing passes).
+        // - 0% threshold (<= 0.001) is unconditionally open (constant open).
+        if (manualThreshold >= 0.999f) {
+            wasOpen = false
+            smoothed = 0f
+            return false
+        }
+        if (manualThreshold <= 0.001f) {
+            wasOpen = true
+            smoothed = 1f
+            return true
+        }
+
         // Blend manual and auto thresholds
         val effectiveThreshold = lerp(manualThreshold, optimalThreshold, autoGateAmount)
 
@@ -100,10 +114,11 @@ class Gate {
         val hysteresis = (effectiveThreshold * 0.25f).coerceIn(0.005f, 0.08f)
         val openThreshold = effectiveThreshold
         val closeThreshold = (effectiveThreshold - hysteresis).coerceAtLeast(0f)
-        val isAbove = if (!wasOpen) {
-            energy > openThreshold
-        } else {
-            energy > closeThreshold
+        val isAbove = when {
+            effectiveThreshold >= 0.999f -> false
+            effectiveThreshold <= 0.001f -> true
+            !wasOpen -> energy > openThreshold
+            else -> energy > closeThreshold
         }
 
         // Asymmetric smoothing: instant open, smooth close.
@@ -129,6 +144,8 @@ class Gate {
 
     /** Get the effective threshold from manual + auto blend. */
     fun effectiveThreshold(manual: Float, autoAmount: Float): Float {
+        if (manual >= 0.999f) return 1f
+        if (manual <= 0.001f) return 0f
         return lerp(manual, optimalThreshold, autoAmount)
     }
 }

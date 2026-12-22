@@ -1,6 +1,7 @@
 package com.ashairfoil.chloevibes
 
 import android.app.Application
+import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -45,6 +46,16 @@ class ChloeVibesApplication : Application() {
     /** Optional UI listener; always invoked on the main thread. */
     @Volatile
     var onSafetyStateChanged: ((SafetyUiState) -> Unit)? = null
+
+    /** Optional UI listener notified when async foreground-service capture starts or stops. */
+    @Volatile
+    var onCaptureStateChanged: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    private var activeMediaProjection: MediaProjection? = null
+
+    @Volatile
+    private var activeProjectionCallback: MediaProjection.Callback? = null
 
     private val watchdogPoll = object : Runnable {
         override fun run() {
@@ -133,15 +144,27 @@ class ChloeVibesApplication : Application() {
         }
     }
 
-    fun startAudioCapture(mode: AudioSourceMode = AudioSourceMode.SystemAudio): Boolean {
+    fun startAudioCapture(
+        mode: AudioSourceMode = AudioSourceMode.SystemAudio,
+        mediaProjection: MediaProjection? = null
+    ): Boolean {
         synchronized(outputLock) {
-            if (outputOwner == OutputOwner.Companion) return false
+            if (outputOwner == OutputOwner.Companion) {
+                if (mediaProjection != null) {
+                    runCatching { mediaProjection.stop() }
+                }
+                AudioCaptureService.stop(applicationContext)
+                return false
+            }
             // Claim the route before starting the producer so the first frame
             // is admitted; revoke first on any start failure.
             outputOwner = OutputOwner.Audio
             clearSafetyBannerLocked()
         }
-        val started = audioCaptureManager.start(mode)
+        if (mediaProjection != null) {
+            installMediaProjection(mediaProjection)
+        }
+        val started = audioCaptureManager.start(mode, mediaProjection)
         var killOrphanProducer = false
         var ok = false
         synchronized(outputLock) {
@@ -154,7 +177,8 @@ class ChloeVibesApplication : Application() {
                     SafetyUiState(
                         watchdogTripped = false,
                         message = if (mode == AudioSourceMode.SystemAudio)
-                            "System audio unavailable. Select Microphone to use room audio."
+                            audioCaptureManager.captureStatus.takeIf { it.isNotBlank() && it != "Stopped" }
+                                ?: "System audio unavailable. Select Microphone to use room audio."
                         else "Microphone unavailable. Check permission and close active calls.",
                         motorsForcedZero = true
                     )
@@ -170,8 +194,93 @@ class ChloeVibesApplication : Application() {
                 killOrphanProducer = true
             }
         }
-        if (killOrphanProducer) stopAudioProducerSafely()
+        if (!started || killOrphanProducer) stopAudioProducerSafely()
+        notifyCaptureStateChanged(ok)
         return ok
+    }
+
+    internal fun onMediaProjectionGranted(projection: MediaProjection) {
+        startAudioCapture(AudioSourceMode.SystemAudio, projection)
+    }
+
+    internal fun onMediaProjectionFailed(reason: String) {
+        synchronized(outputLock) {
+            if (outputOwner == OutputOwner.Audio && !audioCaptureManager.isRunning) {
+                outputOwner = OutputOwner.Idle
+            }
+            stopMotorsSafely()
+            publishSafetyLocked(
+                SafetyUiState(
+                    watchdogTripped = false,
+                    message = reason,
+                    motorsForcedZero = true
+                )
+            )
+        }
+        stopAudioProducerSafely()
+        notifyCaptureStateChanged(false)
+    }
+
+    internal fun onMicrophoneServiceReady() {
+        startAudioCapture(AudioSourceMode.Microphone, null)
+    }
+
+    internal fun onMicrophoneServiceFailed(reason: String) {
+        Log.w("ChloeVibes", "$reason; falling back to direct microphone capture")
+        startAudioCapture(AudioSourceMode.Microphone, null)
+    }
+
+    private fun installMediaProjection(projection: MediaProjection) {
+        releaseMediaProjection()
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (activeMediaProjection === projection) {
+                    activeMediaProjection = null
+                    activeProjectionCallback = null
+                    handleExternalProjectionStop()
+                }
+            }
+        }
+        activeMediaProjection = projection
+        activeProjectionCallback = callback
+        runCatching { projection.registerCallback(callback, mainHandler) }
+    }
+
+    private fun releaseMediaProjection() {
+        val proj = activeMediaProjection
+        val cb = activeProjectionCallback
+        activeMediaProjection = null
+        activeProjectionCallback = null
+        if (proj != null) {
+            if (cb != null) runCatching { proj.unregisterCallback(cb) }
+            runCatching { proj.stop() }
+        }
+    }
+
+    private fun handleExternalProjectionStop() {
+        val stopProducer: Boolean
+        synchronized(outputLock) {
+            if (outputOwner != OutputOwner.Audio) return
+            outputOwner = OutputOwner.Idle
+            mainHandler.removeCallbacks(watchdogPoll)
+            audioWatchdog.disarm()
+            stopMotorsSafely()
+            publishSafetyLocked(
+                SafetyUiState(
+                    watchdogTripped = false,
+                    message = "System audio permission ended; output stopped",
+                    motorsForcedZero = true
+                )
+            )
+            stopProducer = true
+        }
+        if (stopProducer) stopAudioProducerSafely()
+        notifyCaptureStateChanged(false)
+    }
+
+    private fun notifyCaptureStateChanged(capturing: Boolean) {
+        val listener = onCaptureStateChanged
+        mainHandler.post { listener?.invoke(capturing) }
     }
 
     fun stopAudioCapture() {
@@ -189,6 +298,7 @@ class ChloeVibesApplication : Application() {
         // Join the processing thread outside outputLock to avoid deadlock
         // with a frame blocked on the same lock in onOutputUpdate.
         if (stopProducer) stopAudioProducerSafely()
+        notifyCaptureStateChanged(false)
     }
 
     /**
@@ -343,6 +453,8 @@ class ChloeVibesApplication : Application() {
 
     private fun stopAudioProducerSafely() {
         runCatching { audioCaptureManager.stop() }
+        releaseMediaProjection()
+        AudioCaptureService.stop(applicationContext)
     }
 
     private fun stopMotorsSafely(): Boolean =

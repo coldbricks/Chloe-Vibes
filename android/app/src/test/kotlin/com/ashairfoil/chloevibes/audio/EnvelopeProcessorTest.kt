@@ -53,6 +53,21 @@ class EnvelopeProcessorTest {
     }
 
     @Test
+    fun `gate threshold 0 percent stays constant open and 100 percent closes even at unity energy`() {
+        val gate = Gate()
+        // Zero threshold opens even on 0.0 energy and with autoGateAmount = 1.0
+        assertTrue(gate.process(energy = 0f, manualThreshold = 0f, autoGateAmount = 1f, smoothing = 0.5f))
+        assertEquals(0f, gate.effectiveThreshold(0f, 1f), 0f)
+
+        // Open gate normally at mid threshold with unity energy
+        assertTrue(gate.process(energy = 1f, manualThreshold = 0.5f, autoGateAmount = 0f, smoothing = 0.5f))
+
+        // Raising threshold to 100% (1.0) immediately closes even when wasOpen=true and energy=1.0
+        assertFalse(gate.process(energy = 1f, manualThreshold = 1f, autoGateAmount = 1f, smoothing = 0.9f))
+        assertEquals(1f, gate.effectiveThreshold(1f, 1f), 0f)
+    }
+
+    @Test
     fun `played prefire cannot attack again when matching real onset reopens gate`() {
         val beat = lockedDetector()
         val envelope = EnvelopeProcessor()

@@ -166,6 +166,8 @@ class MainScreenState {
     // Device
     var connectionState by mutableStateOf(ConnectionState.Disconnected)
     var connectedDeviceName by mutableStateOf<String?>(null)
+    var rememberedDeviceAddress by mutableStateOf<String?>(null)
+    var rememberedDeviceName by mutableStateOf<String?>(null)
     var batteryLevel by mutableIntStateOf(-1)
     var isCapturing by mutableStateOf(false)
     var audioSource by mutableStateOf(AudioSourceMode.SystemAudio)
@@ -348,6 +350,16 @@ fun MainScreen(
                     tripped = state.watchdogTripped,
                     message = safetyMsg ?: "Motors forced to zero"
                 )
+            } else if (state.isCapturing && state.connectionState == ConnectionState.Disconnected) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val reconnectHint = state.rememberedDeviceName?.let {
+                    "Signal live, no toy connected. Tap Reconnect ($it) or Scan below."
+                } ?: "Signal live, no toy connected. Tap Scan below to connect your toy."
+                SafetyBanner(
+                    tripped = false,
+                    message = reconnectHint,
+                    warning = true
+                )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -371,7 +383,7 @@ fun MainScreen(
                 when {
                     state.isCapturing -> state.captureStatus
                     state.audioSource == AudioSourceMode.Microphone -> "Microphone hears room audio when started"
-                    else -> "System audio follows supported playback on this device"
+                    else -> "System audio hears VLC & Poweramp (Android screen-share prompt is audio-only)"
                 },
                 minLines = 2,
                 maxLines = 2,
@@ -383,6 +395,8 @@ fun MainScreen(
             ControlsRow(
                 isCapturing = state.isCapturing,
                 connectionState = state.connectionState,
+                rememberedDeviceAddress = state.rememberedDeviceAddress,
+                rememberedDeviceName = state.rememberedDeviceName,
                 onStartCapture = onStartCapture,
                 onStopCapture = onStopCapture,
                 onScanDevices = onScanDevices,
@@ -837,7 +851,12 @@ private fun OutputMeter(
                     ConnectionState.Connecting -> ChloeColors.Amber
                     ConnectionState.Disconnected -> ChloeColors.Disconnected
                 }
-                StatusChip(deviceLabel, deviceColor, modifier = Modifier.weight(1f))
+                StatusChip(
+                    deviceLabel,
+                    deviceColor,
+                    large = isCapturing && connectionState == ConnectionState.Disconnected,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             // Reserve the readout even before the first battery response.
@@ -868,13 +887,13 @@ private fun StatusChip(label: String, color: Color, large: Boolean = false, modi
 }
 
 @Composable
-private fun SafetyBanner(tripped: Boolean, message: String) {
+private fun SafetyBanner(tripped: Boolean, message: String, warning: Boolean = false) {
     Card(
         colors = CardDefaults.cardColors(
-            containerColor = if (tripped) {
-                ChloeColors.Error.copy(alpha = 0.18f)
-            } else {
-                ChloeColors.SurfaceVariant
+            containerColor = when {
+                tripped -> ChloeColors.Error.copy(alpha = 0.18f)
+                warning -> ChloeColors.Amber.copy(alpha = 0.22f)
+                else -> ChloeColors.SurfaceVariant
             }
         ),
         shape = RoundedCornerShape(8.dp),
@@ -882,7 +901,11 @@ private fun SafetyBanner(tripped: Boolean, message: String) {
     ) {
         Text(
             text = message,
-            color = if (tripped) ChloeColors.Error else ChloeColors.OnSurface,
+            color = when {
+                tripped -> ChloeColors.Error
+                warning -> ChloeColors.Amber
+                else -> ChloeColors.OnSurface
+            },
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
@@ -1149,6 +1172,8 @@ private fun ClimaxArmRow(
 private fun ControlsRow(
     isCapturing: Boolean,
     connectionState: ConnectionState,
+    rememberedDeviceAddress: String? = null,
+    rememberedDeviceName: String? = null,
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
     onScanDevices: () -> Unit,
@@ -1187,7 +1212,7 @@ private fun ControlsRow(
             )
         }
 
-        // Scan / Connect
+        // Scan / Reconnect / Disconnect
         if (connectionState == ConnectionState.Ready || connectionState == ConnectionState.Connected) {
             Button(
                 onClick = onDisconnectDevice,
@@ -1201,7 +1226,47 @@ private fun ControlsRow(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Disconnect", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
+        } else if (connectionState == ConnectionState.Connecting) {
+            Button(
+                onClick = onDisconnectDevice,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ChloeColors.Amber,
+                    contentColor = Color.Black
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp)
+            ) {
+                Text("Linking...", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            }
         } else {
+            if (rememberedDeviceAddress != null) {
+                val quickLabel = rememberedDeviceName
+                    ?.removePrefix("LVS-")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "Link $it" }
+                    ?: "Reconnect"
+                Button(
+                    onClick = { onConnectDevice(rememberedDeviceAddress) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ChloeColors.Teal,
+                        contentColor = Color.Black
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp)
+                ) {
+                    Text(
+                        quickLabel,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Button(
                 onClick = {
                     onScanDevices()

@@ -8,8 +8,12 @@
 package com.ashairfoil.chloevibes
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +26,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateListOf
 import androidx.core.content.ContextCompat
 import com.ashairfoil.chloevibes.audio.AudioCaptureManager
+import com.ashairfoil.chloevibes.audio.AudioSourceMode
 import com.ashairfoil.chloevibes.audio.AutoLockState
 import com.ashairfoil.chloevibes.audio.EnvelopeState
 import com.ashairfoil.chloevibes.audio.NUM_BANDS
@@ -40,6 +45,9 @@ class MainActivity : ComponentActivity() {
     private val uiState = MainScreenState()
     private val handler = Handler(Looper.getMainLooper())
     private val discoveredDevices = mutableStateListOf<BleDeviceInfo>()
+    private var requiresPlaybackCapture = false
+    private var pendingAutoLockAfterStart = false
+    private var pendingConnectAddress: String? = null
 
     // UI update runnable (~30Hz)
     private val uiUpdateRunnable = object : Runnable {
@@ -83,15 +91,35 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val audioGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
+        val audioGranted = permissions[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         if (audioGranted) {
-            startCapture()
+            beginSelectedCapture()
+        } else {
+            pendingAutoLockAfterStart = false
+        }
+    }
+
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            syncParamsToCapture()
+            AudioCaptureService.startMediaProjectionCapture(this, result.resultCode, data)
+        } else {
+            pendingAutoLockAfterStart = false
+            uiState.safetyMessage = "Grant audio capture permission to hear VLC, Poweramp, or Browser."
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        requiresPlaybackCapture = WindowPresentationPolicy.requiresPlaybackCaptureForSystemAudio(
+            packageManager::hasSystemFeature
+        )
         if (WindowPresentationPolicy.prefersLandscape(packageManager::hasSystemFeature)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         }
@@ -102,6 +130,8 @@ class MainActivity : ComponentActivity() {
         bleDeviceManager = chloeVibesApplication.bleDeviceManager
         uiState.connectionState = bleDeviceManager.connectionState
         uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
+        uiState.rememberedDeviceAddress = bleDeviceManager.rememberedDeviceAddress
+        uiState.rememberedDeviceName = bleDeviceManager.rememberedDeviceName
         uiState.batteryLevel = bleDeviceManager.batteryLevel
         discoveredDevices.addAll(bleDeviceManager.getDiscoveredDevices())
 
@@ -122,6 +152,8 @@ class MainActivity : ComponentActivity() {
             handler.post {
                 uiState.connectionState = state
                 uiState.connectedDeviceName = bleDeviceManager.connectedDeviceName
+                uiState.rememberedDeviceAddress = bleDeviceManager.rememberedDeviceAddress
+                uiState.rememberedDeviceName = bleDeviceManager.rememberedDeviceName
             }
         }
         bleDeviceManager.onBatteryUpdate = { level ->
@@ -146,6 +178,23 @@ class MainActivity : ComponentActivity() {
             uiState.watchdogTripped = safety.watchdogTripped
             uiState.safetyMessage = safety.message
         }
+        chloeVibesApplication.onCaptureStateChanged = { capturing ->
+            uiState.isCapturing = capturing
+            if (capturing) {
+                uiState.watchdogTripped = false
+                uiState.safetyMessage = null
+                if (pendingAutoLockAfterStart) {
+                    pendingAutoLockAfterStart = false
+                    audioCaptureManager.onAutoLockButton()
+                }
+            } else {
+                pendingAutoLockAfterStart = false
+                val safety = chloeVibesApplication.currentSafetyUiState()
+                uiState.watchdogTripped = safety.watchdogTripped
+                uiState.safetyMessage = safety.message
+            }
+            applyKeepScreenOn(capturing)
+        }
 
         // Apply default preset
         val defaultPreset = findPreset("Bass Drum")
@@ -168,10 +217,7 @@ class MainActivity : ComponentActivity() {
                     onStopCapture = { stopCapture() },
                     onStopAll = { emergencyStopAll() },
                     onScanDevices = { scanForDevices() },
-                    onConnectDevice = { address ->
-                        chloeVibesApplication.armConnectedDeviceForCompanion()
-                        bleDeviceManager.connect(address)
-                    },
+                    onConnectDevice = { address -> connectToDevice(address) },
                     onDisconnectDevice = {
                         chloeVibesApplication.disarmCompanion()
                         bleDeviceManager.disconnect()
@@ -183,9 +229,11 @@ class MainActivity : ComponentActivity() {
                     discoveredDevices = discoveredDevices,
                     onAutoLockClick = {
                         if (!uiState.isCapturing) {
+                            pendingAutoLockAfterStart = true
                             requestPermissionsAndStart()
+                        } else {
+                            audioCaptureManager.onAutoLockButton()
                         }
-                        audioCaptureManager.onAutoLockButton()
                     },
                     onAutoLockRevert = {
                         audioCaptureManager.revertAutoLock()
@@ -219,6 +267,7 @@ class MainActivity : ComponentActivity() {
         bleDeviceManager.onConnectionStateChanged = null
         bleDeviceManager.onBatteryUpdate = null
         chloeVibesApplication.onSafetyStateChanged = null
+        chloeVibesApplication.onCaptureStateChanged = null
         if (isFinishing) chloeVibesApplication.disconnectIfNoCompanionSession()
         super.onDestroy()
     }
@@ -237,10 +286,42 @@ class MainActivity : ComponentActivity() {
         }
 
         if (needed.isEmpty()) {
-            startCapture()
+            beginSelectedCapture()
         } else {
             permissionLauncher.launch(needed.toTypedArray())
         }
+    }
+
+    private fun beginSelectedCapture() {
+        syncParamsToCapture()
+        if (uiState.audioSource == AudioSourceMode.SystemAudio &&
+            requiresPlaybackCapture &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        ) {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            if (mgr != null) {
+                try {
+                    val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    } else {
+                        mgr.createScreenCaptureIntent()
+                    }
+                    mediaProjectionLauncher.launch(captureIntent)
+                    return
+                } catch (_: Exception) {
+                    // Fall through to standard capture path if projection intent unavailable.
+                }
+            }
+        }
+        if (uiState.audioSource == AudioSourceMode.Microphone) {
+            try {
+                AudioCaptureService.startMicrophoneCapture(this)
+                return
+            } catch (_: Exception) {
+                // Fall back to in-process capture if foreground service startup fails.
+            }
+        }
+        startCapture()
     }
 
     private fun startCapture() {
@@ -250,7 +331,12 @@ class MainActivity : ComponentActivity() {
             // Successful re-arm clears a prior dead-man banner.
             uiState.watchdogTripped = false
             uiState.safetyMessage = null
+            if (pendingAutoLockAfterStart) {
+                pendingAutoLockAfterStart = false
+                audioCaptureManager.onAutoLockButton()
+            }
         } else {
+            pendingAutoLockAfterStart = false
             val safety = chloeVibesApplication.currentSafetyUiState()
             uiState.watchdogTripped = safety.watchdogTripped
             uiState.safetyMessage = safety.message
@@ -332,6 +418,31 @@ class MainActivity : ComponentActivity() {
     // -----------------------------------------------------------------------
     // BLE scanning
     // -----------------------------------------------------------------------
+
+    private fun connectToDevice(address: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingConnectAddress = address
+            bleConnectPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return
+        }
+        chloeVibesApplication.armConnectedDeviceForCompanion()
+        bleDeviceManager.connect(address)
+        uiState.rememberedDeviceAddress = bleDeviceManager.rememberedDeviceAddress
+        uiState.rememberedDeviceName = bleDeviceManager.rememberedDeviceName
+    }
+
+    private val bleConnectPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val addr = pendingConnectAddress
+        pendingConnectAddress = null
+        if (granted && addr != null) {
+            connectToDevice(addr)
+        }
+    }
 
     private fun scanForDevices() {
         val needed = mutableListOf<String>()

@@ -573,6 +573,20 @@ impl Gate {
             self.optimal_threshold = 0.2;
         }
 
+        // Hard endpoint guarantees (mirror Gate.kt):
+        // - 100% threshold (>= 0.999) is unconditionally closed.
+        // - 0% threshold (<= 0.001) is unconditionally open.
+        if manual_threshold >= 0.999 {
+            self.was_open = false;
+            self.smoothed = 0.0;
+            return false;
+        }
+        if manual_threshold <= 0.001 {
+            self.was_open = true;
+            self.smoothed = 1.0;
+            return true;
+        }
+
         // Blend manual and auto thresholds
         let effective_threshold = lerp(manual_threshold, self.optimal_threshold, auto_gate_amount);
 
@@ -583,7 +597,11 @@ impl Gate {
         let hysteresis = (effective_threshold * 0.25).clamp(0.005, 0.08);
         let open_threshold = effective_threshold;
         let close_threshold = (effective_threshold - hysteresis).max(0.0);
-        let is_above = if !self.was_open {
+        let is_above = if effective_threshold >= 0.999 {
+            false
+        } else if effective_threshold <= 0.001 {
+            true
+        } else if !self.was_open {
             energy > open_threshold
         } else {
             energy > close_threshold
@@ -611,6 +629,12 @@ impl Gate {
     }
 
     pub fn effective_threshold(&self, manual: f32, auto_amount: f32) -> f32 {
+        if manual >= 0.999 {
+            return 1.0;
+        }
+        if manual <= 0.001 {
+            return 0.0;
+        }
         lerp(manual, self.optimal_threshold, auto_amount)
     }
 }

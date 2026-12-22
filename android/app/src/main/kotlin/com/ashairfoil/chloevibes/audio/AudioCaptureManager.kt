@@ -15,16 +15,22 @@ package com.ashairfoil.chloevibes.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.Visualizer
+import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.exp
+import kotlin.math.max
 import kotlin.math.pow
 
 // ---------------------------------------------------------------------------
@@ -124,6 +130,8 @@ class AudioCaptureManager(private val context: Context) {
     private var diagnosticDispatches = 0L
     private var diagnosticLastLogMs = 0L
     private val silentSystemAudioRecovery = SilentSystemAudioRecovery()
+    private val frozenVisualizerDetector = FrozenVisualizerDetector()
+    private val gateHeadroom = GateHeadroomTracker()
     @Volatile var captureStatus: String = "Stopped"
         private set
     private var visualizerSetupFailure: String? = null
@@ -158,6 +166,7 @@ class AudioCaptureManager(private val context: Context) {
     // Visualizer FFT magnitude data (linear, 0.0-1.0 per bin, Rust-parity)
     private var capturedMagnitudes = FloatArray(0)
     @Volatile private var useVisualizerFft = false
+    @Volatile private var usePlaybackCapturePcm = false
     @Volatile private var visualizerSampleRate = 48000
 
     // Silent audio is valid input. Only missing callbacks trigger recovery.
@@ -355,7 +364,10 @@ class AudioCaptureManager(private val context: Context) {
      * @return true if started successfully
      */
     @Synchronized
-    fun start(mode: AudioSourceMode = AudioSourceMode.SystemAudio): Boolean {
+    fun start(
+        mode: AudioSourceMode = AudioSourceMode.SystemAudio,
+        mediaProjection: MediaProjection? = null
+    ): Boolean {
         if (running) return true
         // A stopped producer may still be unwinding a platform callback.
         // Never let it share engine state with a new processing thread.
@@ -363,6 +375,9 @@ class AudioCaptureManager(private val context: Context) {
         sourceMode = mode
         visualizerSetupFailure = null
         silentSystemAudioRecovery.reset()
+        frozenVisualizerDetector.reset()
+        gateHeadroom.reset()
+        usePlaybackCapturePcm = false
         captureStatus = if (mode == AudioSourceMode.SystemAudio) "Waiting for system audio"
             else "Waiting for microphone"
         synchronized(sampleLock) {
@@ -381,9 +396,15 @@ class AudioCaptureManager(private val context: Context) {
         visualizerRestartFailures = 0
         running = true // The microphone worker must see this before it starts.
 
-        Log.i("ChloeVibes", "Starting audio capture in mode: $mode")
+        Log.i("ChloeVibes", "Starting audio capture in mode: $mode (projection=${mediaProjection != null})")
         val started = when (mode) {
-            AudioSourceMode.SystemAudio -> startVisualizer()
+            AudioSourceMode.SystemAudio -> {
+                if (mediaProjection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startPlaybackCapture(mediaProjection)
+                } else {
+                    startVisualizer()
+                }
+            }
             AudioSourceMode.Microphone -> startMicrophone()
         }
 
@@ -426,6 +447,8 @@ class AudioCaptureManager(private val context: Context) {
         val oldMicThread = microphoneThread
         microphoneThread = null
         useVisualizerFft = false
+        usePlaybackCapturePcm = false
+        frozenVisualizerDetector.reset()
         // Fence callbacks before releasing resources. Platform AudioRecord.stop
         // may wait for an in-flight read, so cleanup must not block the UI.
         oldMicThread?.interrupt()
@@ -484,24 +507,22 @@ class AudioCaptureManager(private val context: Context) {
                         if (!running || visualizer !== this@AudioCaptureManager.visualizer || fft.size < 4) return
                         val numBins = fft.size / 2
                         val mags = FloatArray(numBins)
-                        // Linear magnitudes (no dB conversion). Matches Rust
-                        // SpectralAnalyzer's linear FFT output so band energies
-                        // have the same tonal balance on both platforms.
-                        // Raw Visualizer bytes are in ~[-128,127], so sqrt(re^2+im^2)
-                        // peaks around 181; normalize by captureSize/2 (matches
-                        // Rust's 2.0/FFT_SIZE convention) and clamp.
-                        val linearScale = 2f / numBins.toFloat()
-                        // Visualizer FFT layout: fft[0] = Re(DC), fft[1] =
-                        // Re(Nyquist), then Re/Im pairs for bins 1..N/2-1.
-                        // Treating [0]/[1] as a complex pair mixed DC with
-                        // Nyquist energy in bin 0.
-                        mags[0] = (kotlin.math.abs(fft[0].toFloat()) * linearScale)
-                            .coerceIn(0f, 1f)
-                        for (i in 1 until numBins) {
-                            val re = fft[2 * i].toFloat()
-                            val im = fft[2 * i + 1].toFloat()
-                            val mag = kotlin.math.sqrt(re * re + im * im) * linearScale
-                            mags[i] = mag.coerceIn(0f, 1f)
+                        val isFrozen = frozenVisualizerDetector.observe(fft)
+                        if (!isFrozen) {
+                            // Linear magnitudes (no dB conversion). Matches Rust
+                            // SpectralAnalyzer's linear FFT output so band energies
+                            // have the same tonal balance on both platforms.
+                            // Exclude DC bin 0 (fft[0]): static unsigned-PCM offset
+                            // on unfed Visualizer buffers otherwise masquerades as
+                            // 20-60 Hz sub-bass energy.
+                            val linearScale = 2f / numBins.toFloat()
+                            mags[0] = 0f
+                            for (i in 1 until numBins) {
+                                val re = fft[2 * i].toFloat()
+                                val im = fft[2 * i + 1].toFloat()
+                                val mag = kotlin.math.sqrt(re * re + im * im) * linearScale
+                                mags[i] = mag.coerceIn(0f, 1f)
+                            }
                         }
                         synchronized(sampleLock) {
                             if (!running || visualizer !== this@AudioCaptureManager.visualizer) return
@@ -579,6 +600,164 @@ class AudioCaptureManager(private val context: Context) {
                 am.mode == AudioManager.MODE_RINGTONE)
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun startPlaybackCapture(projection: MediaProjection): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            visualizerSetupFailure = "System audio requires recording permission"
+            return false
+        }
+
+        var pendingRecord: AudioRecord? = null
+        return try {
+            val sampleRate = 48000
+            val hopSize = FFT_SIZE / 2
+            val bufferSize = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_FLOAT
+            ).coerceAtLeast(FFT_SIZE * 4 * 2)
+
+            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .build()
+
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            @Suppress("MissingPermission")
+            val record = AudioRecord.Builder()
+                .setAudioPlaybackCaptureConfig(captureConfig)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .build()
+            pendingRecord = record
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                visualizerSetupFailure = "System audio playback capture could not initialize"
+                return false
+            }
+
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                record.release()
+                visualizerSetupFailure = "System audio playback capture did not start"
+                return false
+            }
+
+            audioRecord = record
+            useVisualizerFft = false
+            usePlaybackCapturePcm = true
+            lastSampleTimeMs = SystemClock.elapsedRealtime()
+
+            microphoneThread = Thread({
+                val readBuffer = FloatArray(hopSize)
+                val windowBuffer = FloatArray(FFT_SIZE)
+                val zeroWindow = FloatArray(FFT_SIZE)
+                var accumulatedSincePublish = 0
+                var lastDataMs = SystemClock.elapsedRealtime()
+                var lastPublishMs = 0L
+                var lastSilentPublishMs = 0L
+                try {
+                    while (running && audioRecord === record) {
+                        val read = record.read(
+                            readBuffer,
+                            0,
+                            readBuffer.size,
+                            AudioRecord.READ_NON_BLOCKING
+                        )
+                        val now = SystemClock.elapsedRealtime()
+                        if (read < 0) {
+                            Log.w("ChloeVibes", "Playback capture read failed: $read")
+                            break
+                        }
+                        if (read > 0) {
+                            lastDataMs = now
+                            appendSamplesToWindow(windowBuffer, readBuffer, read)
+                            accumulatedSincePublish += read
+                            if (accumulatedSincePublish >= hopSize) {
+                                // Horizon OS media.has delivers 3840-frame (80 ms) bursts.
+                                // Space consecutive hops across the burst so the 60 Hz DSP
+                                // thread processes every 21 ms hop without overwriting or
+                                // starving between 80 ms blocks.
+                                val sincePublish = now - lastPublishMs
+                                if (lastPublishMs > 0L && sincePublish in 0L..17L) {
+                                    try {
+                                        Thread.sleep(18L - sincePublish)
+                                    } catch (_: InterruptedException) {
+                                        break
+                                    }
+                                }
+                                val publishNow = SystemClock.elapsedRealtime()
+                                lastPublishMs = publishNow
+                                accumulatedSincePublish = 0
+                                val snapshot = windowBuffer.copyOf()
+                                synchronized(sampleLock) {
+                                    if (running && audioRecord === record) {
+                                        capturedSamples = snapshot
+                                        if (diagnosticsEnabled) {
+                                            diagnosticCaptureFrames++
+                                            diagnosticCaptureValues += read
+                                        }
+                                        captureCadence.received(publishNow)
+                                        lastSampleTimeMs = publishNow
+                                    }
+                                }
+                            } else {
+                                lastSampleTimeMs = now
+                            }
+                        } else {
+                            // No active playback packets right now (e.g. VLC/Poweramp paused).
+                            // Wait 220 ms (>2.5x Horizon OS's 80 ms block interval) before
+                            // zeroing so normal inter-burst gaps never cause fake silence
+                            // dropouts during live music, while Pause still zeroes promptly.
+                            if (now - lastDataMs >= 220L && now - lastSilentPublishMs >= 45L) {
+                                windowBuffer.fill(0f)
+                                accumulatedSincePublish = 0
+                                lastSilentPublishMs = now
+                                synchronized(sampleLock) {
+                                    if (running && audioRecord === record) {
+                                        capturedSamples = zeroWindow
+                                        captureCadence.received(now)
+                                        lastSampleTimeMs = now
+                                    }
+                                }
+                            }
+                            try {
+                                Thread.sleep(8L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (running && audioRecord === record) {
+                        Log.w("ChloeVibes", "Playback capture stopped", e)
+                    }
+                }
+            }, "ChloeVibes-PlaybackCapture").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+                start()
+            }
+
+            true
+        } catch (e: Exception) {
+            if (audioRecord === pendingRecord) audioRecord = null
+            runCatching { pendingRecord?.release() }
+            visualizerSetupFailure = "System audio capture failed (${e.javaClass.simpleName})"
+            Log.w("ChloeVibes", "Playback capture initialization failed", e)
+            false
+        }
+    }
+
     private fun startMicrophone(): Boolean {
         if (isCallActive()) return false
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -588,11 +767,12 @@ class AudioCaptureManager(private val context: Context) {
         var pendingRecord: AudioRecord? = null
         return try {
             val sampleRate = 48000
+            val hopSize = FFT_SIZE / 2
             val bufferSize = AudioRecord.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_FLOAT
-            ).coerceAtLeast(FFT_SIZE * 4) // ensure at least FFT_SIZE float samples
+            ).coerceAtLeast(FFT_SIZE * 4 * 2) // ensure room for 50%-overlap hops
 
             @Suppress("MissingPermission")
             val record = AudioRecord(
@@ -612,20 +792,23 @@ class AudioCaptureManager(private val context: Context) {
             record.startRecording()
             audioRecord = record
             useVisualizerFft = false
+            usePlaybackCapturePcm = false
             lastSampleTimeMs = SystemClock.elapsedRealtime()
 
-            // Mic capture runs on its own thread feeding samples
+            // Mic capture runs on a 1024-sample hop (~46.9 Hz) into a 2048-sample window
             microphoneThread = Thread({
-                val buffer = FloatArray(FFT_SIZE)
+                val hopBuffer = FloatArray(hopSize)
+                val windowBuffer = FloatArray(FFT_SIZE)
                 try {
                     while (running && audioRecord === record) {
-                        val read = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                        val read = record.read(hopBuffer, 0, hopBuffer.size, AudioRecord.READ_BLOCKING)
                         if (read < 0) {
                             Log.w("ChloeVibes", "Microphone read failed: $read")
                             break
                         }
                         if (read > 0) {
-                            val samples = buffer.copyOf(read)
+                            appendSamplesToWindow(windowBuffer, hopBuffer, read)
+                            val samples = windowBuffer.copyOf()
                             synchronized(sampleLock) {
                                 if (running && audioRecord === record) {
                                     capturedSamples = samples
@@ -688,7 +871,10 @@ class AudioCaptureManager(private val context: Context) {
                 break
             }
             if (nowCaptureMs - lastSampleTimeMs > STALL_TIMEOUT_MS) {
-                if (sourceMode == AudioSourceMode.SystemAudio && visualizerRestartFailures < 3) {
+                if (sourceMode == AudioSourceMode.SystemAudio &&
+                    useVisualizerFft &&
+                    visualizerRestartFailures < 3
+                ) {
                     visualizerRestartFailures++
                     val oldVisualizer = visualizer
                     visualizer = null
@@ -767,12 +953,12 @@ class AudioCaptureManager(private val context: Context) {
                     val captureSize = mags.size * 2
                     val binRes = sr / captureSize
 
-                    // Calculate band energies from magnitude bins
+                    // Calculate band energies from magnitude bins (skip DC bin 0)
                     val bandEnergies = FloatArray(NUM_BANDS)
                     for (b in 0 until NUM_BANDS) {
                         val loHz = BAND_EDGES[b]
                         val hiHz = BAND_EDGES[b + 1]
-                        val loBin = (loHz / binRes).toInt().coerceIn(0, mags.size - 1)
+                        val loBin = (loHz / binRes).toInt().coerceIn(1, (mags.size - 1).coerceAtLeast(1))
                         val hiBin = (hiHz / binRes).toInt().coerceIn(loBin + 1, mags.size)
                         var sum = 0f
                         for (i in loBin until hiBin) sum += mags[i] * mags[i]
@@ -812,14 +998,26 @@ class AudioCaptureManager(private val context: Context) {
             val captureEnergy = SpectralAnalyzer.extractEnergy(
                 spectralData, params.frequencyMode, params.targetFrequency
             )
-            val rawEnergy = normalizeCaptureEnergy(captureEnergy)
-            val energy = sanitizeUnit(rawEnergy * params.mainVolume)
+            val gateEnergy = gateHeadroom.observe(
+                captureEnergy = captureEnergy,
+                deltaTimeS = deltaTimeS,
+                freshFrame = freshCapture && !missingCapture,
+                mode = params.frequencyMode,
+                targetFreq = params.targetFrequency
+            )
+            val energy = sanitizeUnit(gateEnergy * params.mainVolume)
 
             if (freshCapture) {
                 state.prevSpectralData = state.lastSpectralData
                 state.lastSpectralData = spectralData
             }
-            if (sourceMode == AudioSourceMode.Microphone) {
+            if (sourceMode == AudioSourceMode.SystemAudio && usePlaybackCapturePcm) {
+                captureStatus = when {
+                    missingCapture -> "Waiting for system audio"
+                    spectralData.rmsPower > 0.0005f -> "System audio signal"
+                    else -> "System audio is silent"
+                }
+            } else if (sourceMode == AudioSourceMode.Microphone) {
                 captureStatus = when {
                     missingCapture -> "Waiting for microphone"
                     spectralData.rmsPower > 0.001f -> "Microphone signal"
@@ -828,13 +1026,24 @@ class AudioCaptureManager(private val context: Context) {
             }
             state.lastEnergy = energy
 
-            // Step 3: Gate (uses raw energy so threshold isn't defeated by volume)
+            // Step 3: Gate (uses adaptive-headroom gateEnergy so loud masters
+            // never pin 99% of the Threshold slider at 1.0, and volume does not defeat it)
+            val thresholdHardClosed = params.gateThreshold >= 0.999f
             val gateOpen = when {
+                thresholdHardClosed -> {
+                    state.gate.process(
+                        gateEnergy, params.gateThreshold, params.autoGateAmount, params.gateSmoothing
+                    )
+                    false
+                }
                 missingCapture -> false
                 freshCapture -> state.gate.process(
-                    rawEnergy, params.gateThreshold, params.autoGateAmount, params.gateSmoothing
+                    gateEnergy, params.gateThreshold, params.autoGateAmount, params.gateSmoothing
                 )
                 else -> state.lastGateOpen
+            }
+            if (thresholdHardClosed && state.envelope.state != EnvelopeState.Idle) {
+                state.envelope.reset()
             }
             val effectiveThreshold = state.gate.effectiveThreshold(
                 params.gateThreshold, params.autoGateAmount
@@ -975,7 +1184,7 @@ class AudioCaptureManager(private val context: Context) {
 
             // AUTO-LOCK supervisor: observes frame, manages listen/commit/glide
             if (freshCapture) {
-                autoLock.pushFrame(currentTimeMs, spectralData, rawEnergy, detectedOnset)
+                autoLock.pushFrame(currentTimeMs, spectralData, gateEnergy, detectedOnset)
             }
             val updatedParams = autoLock.update(
                 currentTimeMs,
@@ -989,10 +1198,15 @@ class AudioCaptureManager(private val context: Context) {
                 val diagnosticNow = SystemClock.elapsedRealtime()
                 if (diagnosticNow - diagnosticLastLogMs >= 2_000L) {
                     diagnosticLastLogMs = diagnosticNow
-                    Log.d("ChloeVibes-DSP", "Audio output: source=$sourceMode frame=$frameStatus " +
+                    val captureKind = when {
+                        usePlaybackCapturePcm -> "PlaybackPCM"
+                        useVisualizerFft -> "VisualizerFFT"
+                        else -> "MicPCM"
+                    }
+                    Log.d("ChloeVibes-DSP", "Audio output: source=$sourceMode kind=$captureKind frame=$frameStatus " +
                         "captureFrames=$diagnosticCaptureFrames captureValues=$diagnosticCaptureValues " +
                         "ageMs=${diagnosticNow - lastSampleTimeMs} rms=${spectralData.rmsPower} " +
-                        "rmsSource=${if (useVisualizerFft) "FFT" else "PCM"} " +
+                        "gateE=$gateEnergy thr=${params.gateThreshold} " +
                         "energy=${state.lastEnergy} gate=$gateOpen silence=$silenceClass " +
                         "generated=$finalOutput,$motor2Final dispatches=$diagnosticDispatches " +
                         "ceiling=${params.maxVibe} gain=${params.outputGain}")
@@ -1051,6 +1265,116 @@ class AudioCaptureManager(private val context: Context) {
               }
           }
         }
+    }
+}
+
+private fun appendSamplesToWindow(window: FloatArray, incoming: FloatArray, count: Int) {
+    val n = count.coerceIn(0, incoming.size)
+    if (n <= 0) return
+    if (n >= window.size) {
+        System.arraycopy(incoming, n - window.size, window, 0, window.size)
+    } else {
+        val keep = window.size - n
+        System.arraycopy(window, n, window, 0, keep)
+        System.arraycopy(incoming, 0, window, keep, n)
+    }
+}
+
+/**
+ * Detects frozen Android Visualizer buffers (such as Horizon OS / Quest where
+ * media.has leaves libvisualizer unfed, repeating identical non-zero bytes at
+ * 20 Hz forever). Zeroing frozen frames prevents ghost/possessed vibrations.
+ */
+internal class FrozenVisualizerDetector(
+    private val frozenFramesThreshold: Int = 12
+) {
+    private var previousFft: ByteArray? = null
+    private var identicalFrames: Int = 0
+
+    fun observe(fft: ByteArray): Boolean {
+        var hasAcContent = false
+        for (i in 2 until fft.size) {
+            if (fft[i].toInt() != 0) {
+                hasAcContent = true
+                break
+            }
+        }
+        if (!hasAcContent) {
+            identicalFrames = 0
+            previousFft = null
+            return false
+        }
+        val prev = previousFft
+        if (prev != null && prev.contentEquals(fft)) {
+            if (identicalFrames < frozenFramesThreshold) identicalFrames++
+            return identicalFrames >= frozenFramesThreshold
+        }
+        previousFft = fft.copyOf()
+        identicalFrames = 0
+        return false
+    }
+
+    fun reset() {
+        previousFft = null
+        identicalFrames = 0
+    }
+}
+
+/**
+ * Maps band-extracted captureEnergy into [0, 0.985] for Gate threshold
+ * comparison using a rolling peak headroom ceiling.
+ *
+ * Without headroom tracking, clamp(6 * E)^0.65 clips every loud master frame
+ * above E = 0.167 to 1.0, collapsing the bassline bed and kicks into 99%-100%
+ * of the Threshold slider. Anchoring the minimum ceiling at 0.20 preserves
+ * quiet-track noise rejection while expanding smoothly on loud masters so the
+ * entire 0%-100% slider separates kicks from the continuous bed.
+ */
+internal class GateHeadroomTracker(
+    private val baseCeiling: Float = 0.20f,
+    private val headroomMargin: Float = 1.06f,
+    private val decayTauS: Float = 3.5f
+) {
+    private var rollingPeak: Float = baseCeiling
+    private var lastMode: FrequencyMode? = null
+    private var lastTargetFreq: Float = Float.NaN
+
+    fun observe(
+        captureEnergy: Float,
+        deltaTimeS: Float,
+        freshFrame: Boolean,
+        mode: FrequencyMode,
+        targetFreq: Float
+    ): Float {
+        if (!captureEnergy.isFinite() || captureEnergy <= 0f) {
+            decay(deltaTimeS)
+            return 0f
+        }
+        val focusChanged = mode != lastMode ||
+            (mode != FrequencyMode.Full && kotlin.math.abs(targetFreq - lastTargetFreq) > 1f)
+        if (focusChanged) {
+            rollingPeak = baseCeiling
+            lastMode = mode
+            lastTargetFreq = targetFreq
+        }
+        decay(deltaTimeS)
+        if (freshFrame && captureEnergy > rollingPeak) {
+            rollingPeak = captureEnergy
+        }
+        val ceiling = max(baseCeiling, rollingPeak * headroomMargin)
+        val normalized = (captureEnergy / ceiling).coerceAtLeast(0f)
+        return normalized.toDouble().pow(0.65).toFloat().coerceIn(0f, 0.985f)
+    }
+
+    private fun decay(deltaTimeS: Float) {
+        val dt = if (deltaTimeS.isFinite()) deltaTimeS.coerceIn(0f, 0.25f) else 0.016f
+        rollingPeak = max(baseCeiling, rollingPeak * exp(-dt / decayTauS))
+    }
+
+    fun reset() {
+        rollingPeak = baseCeiling
+        lastMode = null
+        lastTargetFreq = Float.NaN
     }
 }
 

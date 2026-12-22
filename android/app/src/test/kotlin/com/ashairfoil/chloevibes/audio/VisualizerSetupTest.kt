@@ -90,4 +90,35 @@ class VisualizerSetupTest {
         assertEquals(1, first.calls.count { it == "release" })
         assertEquals(0, second.calls.count { it == "release" })
     }
+
+    @Test fun frozenVisualizerDetectorSuppressesStaticQuestPhantomBuffersAndRecoversOnDynamicSignal() {
+        val detector = FrozenVisualizerDetector(frozenFramesThreshold = 4)
+        val staticPhantom = ByteArray(64).apply {
+            this[0] = -128
+            this[2] = 42
+            this[3] = -19
+        }
+        // Initial frame plus 3 repeats reach threshold=4 on the 4th repeat
+        assertFalse(detector.observe(staticPhantom))
+        assertFalse(detector.observe(staticPhantom))
+        assertFalse(detector.observe(staticPhantom))
+        assertFalse(detector.observe(staticPhantom))
+        assertTrue(detector.observe(staticPhantom))
+
+        // First genuinely changing audio frame clears frozen state immediately
+        val liveFrame = staticPhantom.copyOf().apply { this[4] = 17 }
+        assertFalse(detector.observe(liveFrame))
+    }
+
+    @Test fun gateHeadroomTrackerSeparatesBrickwallBedsFromKicksWithoutClippingToOne() {
+        val tracker = GateHeadroomTracker()
+        val silence = tracker.observe(0.0001f, 0.016f, true, FrequencyMode.LowPass, 120f)
+        assertTrue(silence < 0.02f)
+
+        val brickwallKick = tracker.observe(0.38f, 0.016f, true, FrequencyMode.LowPass, 120f)
+        val brickwallBed = tracker.observe(0.165f, 0.016f, true, FrequencyMode.LowPass, 120f)
+        assertTrue(brickwallKick in 0.90f..0.985f, "kick=$brickwallKick")
+        assertTrue(brickwallBed < 0.65f, "bed=$brickwallBed")
+        assertTrue(brickwallKick - brickwallBed > 0.30f)
+    }
 }
