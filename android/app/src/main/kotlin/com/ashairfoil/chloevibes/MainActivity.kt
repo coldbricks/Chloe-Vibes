@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 uiState.envelopeState = state.lastEnvelopeState
                 uiState.bandEnergies = state.lastSpectralData.bandEnergies.copyOf()
                 uiState.climaxPhase = state.lastClimaxPhase
+                uiState.traceFrames = state.trace.copyTo(uiState.traceLevels, uiState.traceHits)
 
                 if (supervisor.isLocked() || supervisor.state is AutoLockState.Listening) {
                     if (supervisor.isLocked()) {

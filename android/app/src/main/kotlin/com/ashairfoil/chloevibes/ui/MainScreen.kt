@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -70,11 +71,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +96,7 @@ import com.ashairfoil.chloevibes.audio.ProcessingParams
 import com.ashairfoil.chloevibes.audio.NUM_BANDS
 import com.ashairfoil.chloevibes.audio.Preset
 import com.ashairfoil.chloevibes.audio.PresetCategory
+import com.ashairfoil.chloevibes.audio.SignalTrace
 import com.ashairfoil.chloevibes.audio.TriggerMode
 import com.ashairfoil.chloevibes.audio.presetsInCategory
 import com.ashairfoil.chloevibes.device.BleDeviceInfo
@@ -164,6 +168,10 @@ class MainScreenState {
     var gateOpen by mutableStateOf(false)
     var envelopeState by mutableStateOf(EnvelopeState.Idle)
     var bandEnergies by mutableStateOf(FloatArray(NUM_BANDS))
+    /** The THRESHOLD wave: filled in place, then [traceFrames] says there is something new to draw. */
+    val traceLevels = FloatArray(SignalTrace.FRAMES)
+    val traceHits = BooleanArray(SignalTrace.FRAMES)
+    var traceFrames by mutableLongStateOf(0L)
 
     // Device
     var connectionState by mutableStateOf(ConnectionState.Disconnected)
@@ -599,6 +607,7 @@ fun MainScreen(
                 SectionHeader("GATE", trailingContent = {
                     GateIndicator(state.gateOpen)
                 })
+                ThresholdWave(state)
                 LabeledSlider("Threshold", state.gateThreshold, 0f, 1f, "%.2f") {
                     state.gateThreshold = it; state.selectedPresetName = "Custom"; onParameterChanged()
                 }
@@ -1351,6 +1360,62 @@ private fun ControlsRow(
             },
             containerColor = ChloeColors.Surface
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threshold wave
+// ---------------------------------------------------------------------------
+
+/**
+ * What the gate hears, moving with the music behind the threshold line, like a noise gate's meter:
+ * under the line it stays dim and does nothing, over it it lights up, and a beam marks every hit.
+ */
+@Composable
+private fun ThresholdWave(state: MainScreenState) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(ChloeColors.Surface)
+            .semantics { contentDescription = "Live level against the threshold" }
+    ) {
+        if (state.traceFrames < 0L) return@Canvas // Read here: a new frame draws again, nothing recomposes.
+        val levels = state.traceLevels
+        val hits = state.traceHits
+        val step = size.width / (levels.size - 1)
+        val line = size.height * (1f - state.gateThreshold.coerceIn(0f, 1f))
+        val top = Path()
+        for (i in levels.indices) {
+            val y = size.height * (1f - levels[i].coerceIn(0f, 1f))
+            if (i == 0) top.moveTo(0f, y) else top.lineTo(i * step, y)
+        }
+        val area = Path().apply {
+            addPath(top)
+            lineTo(size.width, size.height)
+            lineTo(0f, size.height)
+            close()
+        }
+        for (i in hits.indices) {
+            if (!hits[i]) continue
+            val age = i.toFloat() / (hits.size - 1)
+            drawRect(
+                ChloeColors.Pink.copy(alpha = 0.25f + 0.65f * age * age),
+                Offset(i * step - 1.dp.toPx(), 0f), Size(2.dp.toPx(), line)
+            )
+        }
+        clipRect(top = line) {
+            drawPath(area, ChloeColors.Teal.copy(alpha = 0.28f))
+            drawPath(top, ChloeColors.Teal.copy(alpha = 0.7f), style = DrawStroke(1.2.dp.toPx()))
+        }
+        clipRect(bottom = line) {
+            drawPath(area, ChloeColors.Pink.copy(alpha = 0.8f))
+            drawPath(top, ChloeColors.PinkLight, style = DrawStroke(1.5.dp.toPx()))
+        }
+        val ink = if (state.gateOpen) ChloeColors.PinkLight else ChloeColors.OnSurface
+        drawLine(ink.copy(alpha = 0.18f), Offset(0f, line), Offset(size.width, line), 6.dp.toPx())
+        drawLine(ink, Offset(0f, line), Offset(size.width, line), 1.5.dp.toPx())
     }
 }
 

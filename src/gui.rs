@@ -488,6 +488,9 @@ struct GuiApp {
     // Visualization history buffers
     output_history: VecDeque<f32>,
     energy_history: VecDeque<f32>,
+    /// What the gate heard, frame by frame, and where hits started: the THRESHOLD wave.
+    trigger_history: VecDeque<(f32, bool)>,
+    hit_this_frame: bool,
     input_level: f32,
     smoothed_energy: f32,
     raw_energy: f32,
@@ -554,6 +557,8 @@ mod palette {
 // ---------------------------------------------------------------------------
 
 const HISTORY_LEN: usize = 256;
+const THRESHOLD_WAVE_HEIGHT: f32 = 72.0;
+const THRESHOLD_WAVE_PADDING: f32 = 4.0;
 const OUTPUT_HISTORY_HEIGHT: f32 = 80.0;
 
 // ---------------------------------------------------------------------------
@@ -1310,6 +1315,8 @@ impl GuiApp {
             // Visualization history
             output_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
             energy_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            trigger_history: VecDeque::from(vec![(0.0, false); HISTORY_LEN]),
+            hit_this_frame: false,
             input_level: 0.0,
             smoothed_energy: 0.0,
             raw_energy: 0.0,
@@ -2012,6 +2019,9 @@ impl eframe::App for GuiApp {
                     self.own_gate_open,
                 );
                 self.gate_is_open = self.own_gate_open || self.second_voice.gate_open();
+                self.hit_this_frame = self
+                    .second_voice
+                    .hits(current_time_ms, self.envelope.triggered_at(current_time_ms));
 
                 // 7. Optional climax modulation layer. It builds on the music and the
                 // beats at the preset's own volume, wherever INPUT VOLUME stands.
@@ -2290,6 +2300,11 @@ impl eframe::App for GuiApp {
             self.energy_history.push_back(self.raw_energy);
             if self.energy_history.len() > HISTORY_LEN {
                 self.energy_history.pop_front();
+            }
+            self.trigger_history
+                .push_back((self.input_level, std::mem::take(&mut self.hit_this_frame)));
+            if self.trigger_history.len() > HISTORY_LEN {
+                self.trigger_history.pop_front();
             }
 
             // ============================================================
@@ -2834,6 +2849,28 @@ impl eframe::App for GuiApp {
                             defaults::GATE_THRESHOLD;
                     }
                 });
+                let (rect, wave) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), THRESHOLD_WAVE_HEIGHT),
+                    egui::Sense::click_and_drag(),
+                );
+                let wave = wave.on_hover_text(
+                    "What the gate hears, live. Drag the line between the quiet and the kicks.\n\
+                     What rises over it vibrates; a beam marks every hit.",
+                );
+                if wave.clicked() || wave.dragged() {
+                    if let Some(pointer) = wave.interact_pointer_pos() {
+                        self.settings.gate_threshold =
+                            threshold_at(rect.shrink(THRESHOLD_WAVE_PADDING), pointer.y);
+                        mark_custom(&mut self.settings);
+                    }
+                }
+                draw_threshold_wave(
+                    ui.painter(),
+                    rect,
+                    &self.trigger_history,
+                    self.settings.gate_threshold,
+                    self.gate_is_open,
+                );
 
                 ui.add_space(2.0);
 
@@ -3862,6 +3899,88 @@ fn draw_output_history(
     }
 }
 
+/// The threshold a press at `y` on the wave sets, to the slider's two decimals.
+fn threshold_at(plot: Rect, y: f32) -> f32 {
+    let fraction = ((plot.max.y - y) / plot.height().max(1.0)).clamp(0.0, 1.0);
+    (fraction * 100.0).round() / 100.0
+}
+
+/// What the gate hears, moving with the music behind the threshold line, like a noise
+/// gate's meter: under the line it stays dim and does nothing, over it it lights up, and
+/// a beam marks every hit.
+fn draw_threshold_wave(
+    painter: &egui::Painter,
+    rect: Rect,
+    trigger_history: &VecDeque<(f32, bool)>,
+    gate_threshold: f32,
+    gate_is_open: bool,
+) {
+    painter.rect_filled(rect, 4.0, palette::WELL);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0_f32, palette::HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let plot = rect.shrink(THRESHOLD_WAVE_PADDING);
+    let y_of = |level: f32| plot.max.y - plot.height() * level.clamp(0.0, 1.0);
+    let line = y_of(gate_threshold);
+    let last = trigger_history.len().saturating_sub(1).max(1) as f32;
+    let x_of = |i: usize| plot.min.x + plot.width() * i as f32 / last;
+    let faded = |color: Color32, alpha: f32| color.gamma_multiply(alpha);
+
+    for (i, _) in trigger_history
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, hit))| *hit)
+    {
+        let age = i as f32 / last;
+        painter.line_segment(
+            [pos2(x_of(i), plot.min.y), pos2(x_of(i), line)],
+            Stroke::new(2.0_f32, faded(palette::AMBER, 0.25 + 0.65 * age * age)),
+        );
+    }
+    let over = painter.with_clip_rect(Rect::from_min_max(plot.min, pos2(plot.max.x, line)));
+    let under = painter.with_clip_rect(Rect::from_min_max(pos2(plot.min.x, line), plot.max));
+    let levels: Vec<Pos2> = trigger_history
+        .iter()
+        .enumerate()
+        .map(|(i, (level, _))| pos2(x_of(i), y_of(*level)))
+        .collect();
+    for (part, fill, edge) in [
+        (
+            &under,
+            faded(palette::CYAN, 0.22),
+            faded(palette::CYAN, 0.7),
+        ),
+        (&over, faded(palette::AMBER, 0.75), palette::AMBER),
+    ] {
+        let mut area = egui::Mesh::default();
+        for (i, top) in levels.iter().enumerate() {
+            area.colored_vertex(pos2(top.x, plot.max.y), fill);
+            area.colored_vertex(*top, fill);
+            if i > 0 {
+                let v = 2 * i as u32;
+                area.add_triangle(v - 2, v - 1, v);
+                area.add_triangle(v - 1, v, v + 1);
+            }
+        }
+        part.add(Shape::mesh(area));
+        part.add(Shape::line(levels.clone(), Stroke::new(1.5_f32, edge)));
+    }
+    let ink = if gate_is_open {
+        palette::AMBER
+    } else {
+        palette::TEXT_PRIMARY
+    };
+    for (width, alpha) in [(6.0_f32, 0.15_f32), (1.5, 1.0)] {
+        painter.line_segment(
+            [pos2(plot.min.x, line), pos2(plot.max.x, line)],
+            Stroke::new(width, faded(ink, alpha)),
+        );
+    }
+}
+
 /// Draw prettier spectrum frequency bars.
 fn draw_spectrum_bars(
     painter: &egui::Painter,
@@ -4134,6 +4253,25 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn the_threshold_wave_reads_the_line_where_it_draws_it() {
+        let plot = Rect::from_min_max(pos2(10.0, 20.0), pos2(300.0, 84.0));
+        for hundredths in 0..=100 {
+            let threshold = hundredths as f32 / 100.0;
+            let y = plot.max.y - plot.height() * threshold;
+            assert!((threshold_at(plot, y) - threshold).abs() < 1e-6);
+        }
+        assert_eq!(threshold_at(plot, -500.0), 1.0);
+        assert_eq!(threshold_at(plot, 500.0), 0.0);
+    }
+
+    #[test]
+    fn a_new_second_voice_counts_only_the_first_voices_hits() {
+        let voice = audio::SecondVoice::new();
+        assert!(voice.hits(16.0, true));
+        assert!(!voice.hits(16.0, false));
+    }
 
     #[test]
     fn cycling_long_connection_messages_cannot_change_status_row_size() {

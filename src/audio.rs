@@ -2276,6 +2276,7 @@ pub struct SecondVoice {
     is_beat: bool,
     level: f32,
     is_first_open: bool,
+    quiet_hit_ms: f32,
     /// With the slider down, what the preset's own pulse started with: its energy, and its
     /// onset or 0 when the gate alone started it.
     pub own_energy: f32,
@@ -2300,6 +2301,7 @@ impl SecondVoice {
             is_beat: false,
             level: 0.0,
             is_first_open: false,
+            quiet_hit_ms: f32::NAN,
             own_energy: 0.0,
             own_onset: 0.0,
             is_playing: false,
@@ -2447,10 +2449,20 @@ impl SecondVoice {
             return self.late_kick.play(now_ms, fired, is_open, first_level);
         }
         if self.is_playing {
+            if self.level > first_level && self.envelope.triggered_at(now_ms) {
+                self.quiet_hit_ms = now_ms;
+            }
             first_level.max(self.level)
         } else {
             first_level
         }
+    }
+
+    /// After [`SecondVoice::join`]: the toy starts a hit with this frame, by the first
+    /// voice's count or this one's. A kick and its own quiet first window are one hit.
+    pub fn hits(&self, now_ms: f32, is_first_hit: bool) -> bool {
+        let is_same_kick = now_ms - self.quiet_hit_ms <= LateKick::SAME_KICK_MS;
+        now_ms == self.quiet_hit_ms || is_first_hit && !is_same_kick
     }
 }
 
