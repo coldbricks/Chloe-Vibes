@@ -73,6 +73,8 @@ class ProcessingState {
     @Volatile var lastEnvelopeState: EnvelopeState = EnvelopeState.Idle
     /** Climax cycle progress in [0, 1) for UI CYCLE % readout. */
     @Volatile var lastClimaxPhase: Float = 0f
+    /** What the gate heard and where hits started, for the live THRESHOLD display. */
+    val trace = SignalTrace()
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +400,7 @@ class AudioCaptureManager(private val context: Context) {
         }
         state.envelope.reset()
         state.secondVoice.reset()
+        state.trace.reset()
         state.ownGateOpen = false
         state.beatDetector = BeatDetector()
         state.gate = Gate()
@@ -1151,6 +1154,10 @@ class AudioCaptureManager(private val context: Context) {
             state.lastEnvelopeOutput = voiceOutput
             state.lastEnvelopeState =
                 if (voiceOutput > envelopeOutput) state.secondVoice.state else state.envelope.state
+            state.trace.add(
+                if (missingCapture) 0f else input.gate,
+                state.secondVoice.hits(currentTimeMs, state.envelope.triggeredAt(currentTimeMs))
+            )
 
             // Step 6: Climax engine. It builds on the music and the beats at the preset's own volume,
             // wherever INPUT VOLUME stands.
@@ -1580,6 +1587,7 @@ class SecondVoice {
     private var isBeat = false
     private var level = 0f
     private var isFirstOpen = false
+    private var quietHitMs = Float.NaN
 
     /** With the slider down, what the preset's own pulse started with: its energy, and its onset or 0 when the gate alone started it. */
     var ownEnergy: Float = 0f
@@ -1617,6 +1625,7 @@ class SecondVoice {
         isBeat = false
         level = 0f
         isFirstOpen = false
+        quietHitMs = Float.NaN
         isPlaying = false
     }
 
@@ -1706,12 +1715,62 @@ class SecondVoice {
         val isResting = first.state == EnvelopeState.Sustain && first.silenceEvent
         isPlaying = !isLowered && level > 0f && !isResting
         if (isLowered) return lateKick.play(nowMs, first.triggeredAt(nowMs), isOpen, firstLevel)
+        if (isPlaying && level > firstLevel && envelope.triggeredAt(nowMs)) quietHitMs = nowMs
         return if (isPlaying) maxOf(firstLevel, level) else firstLevel
     }
+
+    /**
+     * After [join]: the toy starts a hit with this frame, by the first voice's count or this one's.
+     * A kick and its own quiet first window are one hit.
+     */
+    fun hits(nowMs: Float, isFirstHit: Boolean): Boolean =
+        nowMs == quietHitMs || isFirstHit && !(nowMs - quietHitMs <= LateKick.SAME_KICK_MS)
 
     private companion object {
         /** Just over the 1.05 an onset needs to count: a soft hit starts on the beat, without a strong one's extra punch. */
         const val PLAIN_ONSET = 1.051f
+    }
+}
+
+/**
+ * The last [FRAMES] processing frames (about 4 s) of what the gate hears, and where a hit started,
+ * for the live THRESHOLD display. The processing thread writes and any thread copies: a frame being
+ * written may straddle, which a picture never shows. It feeds nothing back into the engine.
+ */
+class SignalTrace {
+    private val levels = FloatArray(FRAMES)
+    private val hits = BooleanArray(FRAMES)
+
+    /** Frames written since the last [reset]. */
+    @Volatile var frames: Long = 0L
+        private set
+
+    fun reset() {
+        frames = 0L
+    }
+
+    fun add(level: Float, isHit: Boolean) {
+        val frame = frames
+        val slot = (frame % FRAMES).toInt()
+        levels[slot] = level
+        hits[slot] = isHit
+        frames = frame + 1L
+    }
+
+    /** Copies the trace, oldest frame first; what has not been written yet is at rest. Returns [frames]. */
+    fun copyTo(level: FloatArray, hit: BooleanArray): Long {
+        val end = frames
+        for (i in 0 until FRAMES) {
+            val frame = end - FRAMES + i
+            val slot = if (frame >= 0L) (frame % FRAMES).toInt() else -1
+            level[i] = if (slot >= 0) levels[slot] else 0f
+            hit[i] = slot >= 0 && hits[slot]
+        }
+        return end
+    }
+
+    companion object {
+        const val FRAMES = 240
     }
 }
 
