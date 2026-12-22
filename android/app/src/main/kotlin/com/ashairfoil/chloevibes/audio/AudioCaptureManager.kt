@@ -1055,7 +1055,7 @@ class AudioCaptureManager(private val context: Context) {
             // Threshold slider at 1.0). Opens on what crosses at the slider and at the preset's
             // own volume; what only a raised INPUT VOLUME lets in belongs to the second voice.
             val ownInput = minOf(input.gate, gateEnergy)
-            val thresholdHardClosed = params.gateThreshold >= 0.999f
+            val thresholdHardClosed = triggerLine(params.gateThreshold, params.mainVolume) >= 0.999f
             val gateOpen = when {
                 thresholdHardClosed -> {
                     state.gate.process(
@@ -1474,6 +1474,12 @@ internal fun inputSensitivity(volume: Float, strengthVolume: Float): Float {
     return slider / own.coerceIn(MIN_STRENGTH_VOLUME, MAX_STRENGTH_VOLUME)
 }
 
+/**
+ * The THRESHOLD line for [volume]. An INPUT VOLUME of 0 hears nothing, so it closes the line, also
+ * one that is all the way down and lets everything through. Mirror of Rust audio::trigger_line.
+ */
+internal fun triggerLine(threshold: Float, volume: Float): Float = if (volume > 0f) threshold else 1f
+
 /** [atPreset] (GateHeadroomTracker's scale, a 0.65 power of the capture) as the gate hears it. */
 internal fun heardGateEnergy(atPreset: Float, volume: Float, strengthVolume: Float): Float =
     if (volume == strengthVolume) atPreset
@@ -1639,7 +1645,8 @@ class SecondVoice {
         isLowered = sensitivity < 1f
         if (missing) isOver = false
         else if (fresh) isOver = gate.process(
-            maxOf(heard, atPreset), params.gateThreshold, params.autoGateAmount, params.gateSmoothing, atPreset
+            maxOf(heard, atPreset), triggerLine(params.gateThreshold, params.mainVolume),
+            params.autoGateAmount, params.gateSmoothing, atPreset
         )
     }
 

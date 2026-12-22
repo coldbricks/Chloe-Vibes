@@ -289,6 +289,37 @@ class EnvelopeProcessorTest {
     }
 
     @Test
+    fun `input volume 0 is silence, also with the threshold all the way down`() {
+        assertEquals(1f, triggerLine(0f, 0f), 0f)
+        assertEquals(1f, triggerLine(0.4f, 0f), 0f)
+        assertEquals(1f, triggerLine(0f, Float.NaN), 0f)
+        assertEquals(0f, triggerLine(0f, 0.1f), 0f)
+        assertEquals(0.4f, triggerLine(0.4f, 10f), 0f)
+        assertFalse(Gate().process(energy = 0f, manualThreshold = triggerLine(0f, 0f), autoGateAmount = 0f, smoothing = 0f))
+        val voice = SecondVoice()
+        val off = ProcessingParams(gateThreshold = 0f).copy(mainVolume = 0f)
+        voice.listen(off, fresh = true, missing = false, heard = 0f, atPreset = 0.9f)
+        assertFalse(voice.presetGateOpen, "the preset, unheard, rests too")
+    }
+
+    @Test
+    fun `the live trace is the last four seconds, oldest first`() {
+        val trace = SignalTrace()
+        val levels = FloatArray(SignalTrace.FRAMES)
+        val hits = BooleanArray(SignalTrace.FRAMES)
+        trace.add(0.25f, isHit = true)
+        trace.copyTo(levels, hits)
+        assertEquals(0.25f, levels.last(), 0f)
+        assertTrue(hits.last() && hits.count { it } == 1 && levels.dropLast(1).all { it == 0f }, "one frame so far")
+        for (i in 1..SignalTrace.FRAMES + 10) trace.add(i / 1000f, isHit = i % 30 == 0)
+        trace.copyTo(levels, hits)
+        for (i in levels.indices) {
+            assertEquals((i + 11) / 1000f, levels[i], 0f, "frame $i")
+            assertEquals((i + 11) % 30 == 0, hits[i], "frame $i")
+        }
+    }
+
+    @Test
     fun `auto gate learns from the music, so input volume cannot drag the line along`() {
         // Loud and quiet hits taking turns, 20 s, Auto-Sense at 50 %.
         fun run(volume: Float): Triple<Float, Int, Int> {

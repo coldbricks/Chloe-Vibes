@@ -2133,6 +2133,17 @@ pub fn input_sensitivity(volume: f32, strength_volume: f32) -> f32 {
     volume / clean_strength_volume(strength_volume)
 }
 
+/// The THRESHOLD line for `volume`. An INPUT VOLUME of 0 hears nothing, so it closes the
+/// line, also one that is all the way down and lets everything through. Mirrors
+/// triggerLine in AudioCaptureManager.kt.
+pub fn trigger_line(threshold: f32, volume: f32) -> f32 {
+    if volume > 0.0 {
+        threshold
+    } else {
+        1.0
+    }
+}
+
 /// Fork one frame. `at_preset` is the normalized capture at the preset's own
 /// volume, `gate` the same capture as the trigger hears it.
 pub fn fork_input(at_preset: f32, gate: f32, strength_volume: f32) -> ForkedInput {
@@ -2689,6 +2700,17 @@ mod tests {
         ] {
             assert!((input_sensitivity(volume, strength) - ratio).abs() < 1e-5);
         }
+        // Volume 0 closes the line, also one that is all the way down.
+        for (threshold, volume, line) in [
+            (0.0, 0.0, 1.0),
+            (0.4, 0.0, 1.0),
+            (0.0, f32::NAN, 1.0),
+            (0.0, 0.1, 0.0),
+            (0.4, 10.0, 0.4),
+        ] {
+            assert_eq!(trigger_line(threshold, volume), line);
+        }
+        assert!(!Gate::new().process(0.0, 0.9, trigger_line(0.0, 0.0), 0.0, 0.0));
         // A kick the lowered slider hears late. One frame: the preset's own pulse and
         // whether it fires, the slider's, its gate, what the toy gets.
         let mut kick = LateKick::default();

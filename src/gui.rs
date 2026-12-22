@@ -1852,18 +1852,19 @@ impl eframe::App for GuiApp {
                 // parity). Same fresh-frame rule: close smoothing is per-call, so
                 // duplicate ticks closed several times too fast.
                 self.second_voice.set_sensitivity(sensitivity);
+                let line = audio::trigger_line(self.settings.gate_threshold, main_mul);
                 if fresh_spectral {
                     self.own_gate_open = self.gate.process(
                         input.gate.min(normalized_input),
                         normalized_input,
-                        self.settings.gate_threshold,
+                        line,
                         self.settings.auto_gate_amount,
                         self.settings.gate_smoothing,
                     );
                     self.second_voice.hear(
                         input.gate,
                         normalized_input,
-                        self.settings.gate_threshold,
+                        line,
                         self.settings.auto_gate_amount,
                         self.settings.gate_smoothing,
                     );
