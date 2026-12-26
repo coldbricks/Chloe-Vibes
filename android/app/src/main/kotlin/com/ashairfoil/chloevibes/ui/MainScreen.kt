@@ -300,7 +300,7 @@ fun MainScreen(
         ) {
             // Header
             Text(
-                text = "CHLOE VIBES",
+                text = "VEWAN VIBEZZ",
                 color = ChloeColors.Purple,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,

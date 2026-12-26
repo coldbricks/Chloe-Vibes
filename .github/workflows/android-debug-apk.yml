@@ -29,11 +29,11 @@ jobs:
       - name: Prepare APK file
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/ChloeVibes-latest-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/VewanVibezz-latest-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ChloeVibes-latest-debug-apk
-          path: dist/ChloeVibes-latest-debug.apk
+          name: VewanVibezz-latest-debug-apk
+          path: dist/VewanVibezz-latest-debug.apk
           if-no-files-found: error

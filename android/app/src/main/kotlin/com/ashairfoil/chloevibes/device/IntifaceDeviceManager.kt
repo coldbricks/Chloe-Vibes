@@ -514,7 +514,7 @@ class IntifaceDeviceManager(context: Context) : HapticDevice {
 
     private companion object {
         const val TAG = "ChloeVibes-Intiface"
-        const val CLIENT_NAME = "Chloe Vibes Android"
+        const val CLIENT_NAME = "Vewan Vibezz Android"
         const val DEFAULT_URL = "ws://127.0.0.1:12345"
         const val PREFS_NAME = "chloevibes_intiface"
         const val PREF_URL = "server_url"
